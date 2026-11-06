@@ -1,1 +1,42 @@
+library(mice)
 
+# 1. Make sure types are right BEFORE imputing
+datos_limpios_conTODAS$FIDELIDAD_DEST <- as.factor(datos_limpios_conTODAS$FIDELIDAD_DEST)      # use factor(..., ordered = TRUE) if ordinal
+datos_limpios_conTODAS$GRADO_SATISF   <- as.numeric(datos_limpios_conTODAS$GRADO_SATISF)
+
+# 2. Inspect missingness
+md.pattern(datos_limpios_conTODAS)          # confirms the two variables go missing together
+# optionally: naniar::vis_miss(df); naniar::mcar_test(df)
+
+# 3. Dry run to get default methods and predictor matrix
+ini  <- mice(datos_limpios_conTODAS, maxit = 0)
+meth <- ini$method
+pred <- ini$predictorMatrix
+
+# 4. Set methods
+meth["GRADO_SATISF"]   <- "pmm"
+meth["FIDELIDAD_DEST"] <- "polyreg"   # or "logreg" / "polr"
+
+# 5. Predictor matrix: drop IDs, etc.
+pred[, "id"] <- 0
+pred["id", ] <- 0
+
+# 6. Impute
+imp <- mice(datos_limpios_conTODAS,
+            m = 30,              # number of imputed datasets
+            maxit = 20,          # iterations
+            method = meth,
+            predictorMatrix = pred,
+            seed = 123)
+
+# 7. Diagnostics
+plot(imp)                          # convergence: chains should mix with no trend
+densityplot(imp, ~ score)          # imputed vs observed distribution
+stripplot(imp, score ~ .imp, pch = 20)
+# for the categorical variable, compare proportions across imputations:
+# lapply(1:imp$m, function(i) prop.table(table(complete(imp, i)$cat_var)))
+
+# 8. Analyze each dataset and pool with Rubin's rules
+fit    <- with(imp, lm(outcome ~ score + cat_var + other_vars))
+pooled <- pool(fit)
+summary(pooled, conf.int = TRUE)
