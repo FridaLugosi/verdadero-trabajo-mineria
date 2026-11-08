@@ -29,4 +29,12 @@ El grado de satisfacción y la fidelidad del viaje no puede ser una variable pre
 
 PROVDEST determines CCAADEST (each province belongs to one region), and both sit under PAISDEST. Keep only the levels you need. se dejan para tener granularidad del dato.
 
+What the GASTO_* variables seem to be. Each is a Sí/No flag for whether the traveler spent anything in a category: accommodation, transport, bars and restaurants, activities, durable goods, other.
+	-GASTO_ALOJA is mostly knowable in advance. It’s almost the same as ALOJAPRIN (V = 0.91): about 0–4% “Sí” for own home or relatives’ homes, and 90–100% for hotels, rentals and so on. If you know where you’ll stay, you know whether you’ll pay for lodging.
+	-GASTO_BAREST and GASTO_ACT aren’t knowable in advance. They describe behaviour during the trip.
+	-GASTO_TRANS is odd. The 72 trips with “No” have a higher average spend (€1,477 against €497), probably because transport was bundled into a package.
+
+
 Conservación de atípicos: Se decidió mantener todos los valores atípicos sin modificación, tras confirmar que corresponden a observaciones extremas reales del fenómeno analizado y no a errores de captura o medición.
+
+
