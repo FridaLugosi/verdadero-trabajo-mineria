@@ -1,0 +1,163 @@
+library(randomForest)
+
+# ---- Settings ----------------------------------------------------------------
+SEED           <- 2026
+RUN_IMPORTANCE <- TRUE    # step 2 takes a few minutes; set FALSE to skip
+MIN_IMP        <- 0.1     # min. mean relative MSE increase (%) to keep a variable
+TOP_K          <- 25      # size of the "top-k" set
+NTREE          <- 300
+K_FOLDS        <- 5
+
+set.seed(SEED)
+
+# ==============================================================================
+# 0. LOAD + PREPARE
+# ==============================================================================
+raw <- datos_limpios
+  
+# Structural NAs 
+raw$GRADO_SATISF[is.na(raw$GRADO_SATISF)]     <- -1
+raw$FIDELIDAD_DEST[is.na(raw$FIDELIDAD_DEST)] <- "Sin dato"
+
+train <- raw[raw$df_type == "train", ]
+test  <- raw[raw$df_type == "test",  ]      # GASTOFI_TOTAL is NA here
+
+# Never used as predictors:
+#   ID, df_type      -> identifiers
+#   LOG_GAST_OF_TOTAL-> log of the target itself (pure leakage)
+#   GASTOFI_TOTAL    -> the target
+not_predictors <- c("ID", "df_type", "LOG_GAST_OF_TOTAL", "GASTOFI_TOTAL")
+X_all <- train[, setdiff(names(train), not_predictors)]
+
+# Target on log scale (spend is strongly right-skewed: median ~346, max ~6058)
+y <- log(train$GASTOFI_TOTAL)
+
+cat("Train rows:", nrow(train), "| Test rows:", nrow(test),
+    "| Candidate predictors:", ncol(X_all), "\n")
+
+# ==============================================================================
+# 1. VARIABLE GROUPS
+# ==============================================================================
+all_vars  <- names(X_all)
+acti_vars <- grep("^ACTI_", all_vars, value = TRUE)
+
+# Known only AFTER the trip (derived from the expenditure breakdown or from satisfaction surveys)
+post_trip <- c(grep("^GASTO_", all_vars, value = TRUE),
+               "GRADO_SATISF", "FIDELIDAD_DEST")
+
+# The 16 variables proposed in the original analysis
+user_drop <- c("ACTI_RURALES", "ACTI_AVENTURA", "ACTI_GOLF", "GASTO_TRANS",
+               "PAGO_TRANS", "PAGO_ALOJA", "VIAJA_OTROSFAMILIARES",
+               "ACTI_DEPOR", "ACTI_GASTRO", "ACTI_OTROSDEPORTES",
+               "ACTI_JUEGOS", "ACTI_RELIGION",
+               "NACION", "URBA", "PAISNACIO", "MH")
+
+# Importance indistinguishable from zero in held-out CV (< 0.1%)
+near_zero <- c("ACTI_RURALES", "ACTI_AVENTURA", "ACTI_GOLF", "ACTI_DEPOR",
+               "ACTI_GASTRO", "ACTI_OTROSDEPORTES", "ACTI_JUEGOS",
+               "ACTI_RELIGION", "ACTI_CAZA", "ACTI_CABALLO", "ACTI_ESPECDEPOR",
+               "ACTI_RELAX", "ACTI_CONGRESOS", "ACTI_NAVEGA", "ACTI_DIVER",
+               "ACTI_TEMATICOS", "ACTI_ESPECULTU", "ACTI_OTRASCULTU",
+               "ACTI_OTROSNAUTICOS", "GASTO_TRANS", "PAGO_ALOJA", "PAGO_MANUT",
+               "VIAJA_OTROSFAMILIARES", "VIAJA_COMPTRABAJO", "PPAL_TRANSP_PAQ",
+               "PAQ_COMBEB", "NACION")
+
+# Redundant: PROVDEST is nested in CCAADEST (Cramer's V = 1);
+# PAISNACIO is a function of NACION; PAISNAC is almost the same (V = 0.84)
+redundant <- c("PROVDEST", "PAISNACIO", "NACION")
+
+# Small activity flags that DO show a consistent (small) positive signal
+acti_keep <- c("ACTI_PLAYA", "ACTI_CIUDADES", "ACTI_VISITASCULTU",
+               "ACTI_FAMILIA", "ACTI_AREASNATU")
+
+# Minimal baseline
+core5 <- c("NPERNOC", "ALOJAPRIN", "TRANSPRIN", "PAISDEST", "TIPOVIAJ")
+
+# Helper: drop variables, warning about names that do not exist
+drop_vars <- function(vars, drop) {
+  miss <- setdiff(drop, vars)
+  if (length(miss)) message("Note - not in data: ", paste(miss, collapse = ", "))
+  setdiff(vars, drop)
+}
+
+# ==============================================================================
+# 2. HELD-OUT PERMUTATION IMPORTANCE (repeated K-fold)
+#    Importance = % increase in held-out MSE after permuting a variable.
+#    More reliable than a single OOB run: gives mean and SD across folds.
+# ==============================================================================
+perm_importance_cv <- function(X, y, k = K_FOLDS, ntree = NTREE,
+                               nrep = 3, seed = 1) {
+  set.seed(seed)
+  folds <- sample(rep(seq_len(k), length.out = nrow(X)))
+  res <- matrix(NA_real_, nrow = k, ncol = ncol(X),
+                dimnames = list(NULL, names(X)))
+  for (f in seq_len(k)) {
+    tr <- folds != f
+    te <- !tr
+    m <- randomForest(x = X[tr, , drop = FALSE], y = y[tr], ntree = ntree,
+                      mtry = max(1, floor(ncol(X) / 3)), nodesize = 5)
+    Xte  <- X[te, , drop = FALSE]
+    base <- mean((y[te] - predict(m, Xte))^2)
+    for (v in names(X)) {
+      d <- numeric(nrep)
+      for (r in seq_len(nrep)) {
+        Xp      <- Xte
+        Xp[[v]] <- sample(Xp[[v]])          # permute (keeps factor levels)
+        d[r]    <- mean((y[te] - predict(m, Xp))^2) - base
+      }
+      res[f, v] <- 100 * mean(d) / base
+    }
+    cat("  importance fold", f, "of", k, "done\n")
+  }
+  out <- data.frame(var    = colnames(res),
+                    mean   = colMeans(res),
+                    sd     = apply(res, 2, sd),
+                    n_neg  = colSums(res < 0),
+                    row.names = NULL)
+  out$lower <- out$mean - 2 * out$sd / sqrt(k)   # rough lower bound
+  out[order(-out$mean), ]
+}
+
+imp <- NULL
+if (RUN_IMPORTANCE) {
+  cat("Computing held-out permutation importance...\n")
+  # Computed on the set WITHOUT leakage/post-trip variables, so that
+  # GASTO_ALOJA etc. do not mask the real pre-trip predictors.
+  base_pre <- drop_vars(all_vars, c(post_trip, redundant))
+  imp <- perm_importance_cv(X_all[, base_pre], y)
+  print(head(imp, 30), digits = 3)
+  dir.create(OUT_DIR, showWarnings = FALSE)
+  write.csv(imp, file.path(OUT_DIR, "importance_pretrip.csv"), row.names = FALSE)
+}
+
+# ==============================================================================
+# 3. CANDIDATE VARIABLE SETS
+# ==============================================================================
+sets <- list(
+  S0_all               = all_vars,
+  S1_drop_original_16  = drop_vars(all_vars, user_drop),
+  S2_drop_near_zero    = drop_vars(all_vars, near_zero),
+  S3_drop_all_ACTI     = drop_vars(all_vars, acti_vars),
+  # Recommended for "predict spend from trip + traveler characteristics":
+  S4_pretrip           = drop_vars(all_vars, unique(c(near_zero, post_trip, redundant))),
+  S5_pretrip_core5     = core5
+)
+
+# Data-driven sets (need step 2)
+if (!is.null(imp)) {
+  sets$S6_pretrip_topK <- head(imp$var, TOP_K)
+  sets$S7_pretrip_auto <- imp$var[imp$mean >= MIN_IMP & imp$lower > 0]
+}
+
+cat("\nVariables per set:\n")
+print(vapply(sets, length, integer(1)))
+
+# ------------------------------------------------------------------------------
+# Notes
+# - The models predict log(GASTOFI_TOTAL). Back-transform with exp(); for an
+#   unbiased mean in euros multiply by a smearing factor
+#   mean(exp(residuals)) estimated on the training data.
+# - Importance was computed once on the same folds used for comparison, so
+#   scores of the data-driven sets (S6, S7) are slightly optimistic. For the
+#   final report, nest the selection inside the CV loop.
+# ------------------------------------------------------------------------------
