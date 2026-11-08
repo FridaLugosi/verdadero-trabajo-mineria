@@ -1,1 +1,36 @@
+library(dplyr)
+library(corrplot)
+library(vcd)
+library(randomForest)
 
+# 1. Split first, then explore only the training data
+df_train <- datos_limpios_conTODAS %>%
+  filter(df_type == "train") %>%
+  select(-df_type, -LOG_GASTOFI_TOTAL) %>%
+  mutate(across(where(is.character), as.factor))
+
+# 2. Correlations (numeric variables)
+df_numerico <- df_train %>% select(where(is.numeric))
+matriz_corr <- cor(df_numerico, use = "pairwise.complete.obs")
+corrplot(matriz_corr, method = "circle", tl.cex = 0.6)
+
+# 3. Associations (categorical variables)
+df_cat <- df_train %>%
+  select(where(is.factor)) %>%
+  select(where(~ nlevels(droplevels(.x)) > 1))   # drop single-level factors
+
+cramer_mat <- sapply(df_cat, function(x)
+  sapply(df_cat, function(y)
+    suppressWarnings(assocstats(table(x, y))$cramer)))
+
+corrplot(cramer_mat, is.corr = FALSE, method = "color", tl.cex = 0.6)
+
+# 4. Embedded selection with random forest
+df_rf <- na.omit(df_train)
+
+set.seed(123)
+rf_modelo <- randomForest(GASTOFI_TOTAL ~ ., data = df_rf,
+                          importance = TRUE, ntree = 500)
+
+importance(rf_modelo)
+varImpPlot(rf_modelo)
