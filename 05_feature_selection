@@ -3,10 +3,12 @@ library(corrplot)
 library(vcd)
 library(randomForest)
 
+datos_limpios_sin <- datos_limpios_sin %>% select(-c(ID))
+
 # 1. Split first, then explore only the training data
-df_train <- datos_limpios_conTODAS %>%
+df_train <- datos_limpios_sin %>%
   filter(df_type == "train") %>%
-  select(-df_type, -LOG_GASTOFI_TOTAL) %>%
+  select(-df_type) %>%
   mutate(across(where(is.character), as.factor))
 
 # 2. Correlations (numeric variables)
@@ -23,14 +25,38 @@ cramer_mat <- sapply(df_cat, function(x)
   sapply(df_cat, function(y)
     suppressWarnings(assocstats(table(x, y))$cramer)))
 
-corrplot(cramer_mat, is.corr = FALSE, method = "color", tl.cex = 0.6)
+library(corrplot)
+
+cramer_mat[is.na(cramer_mat) | is.nan(cramer_mat)] <- 0
+cramer_temp <- cramer_mat
+diag(cramer_temp) <- 0  # Temporarily ignore self-associations
+keep_vars <- apply(cramer_temp, 1, function(x) any(x >= 0.20, na.rm = TRUE))
+
+cramer_filtered <- cramer_mat[keep_vars, keep_vars]
+
+par(mar = c(1, 1, 3, 1))
+
+corrplot(
+  cramer_filtered,
+  is.corr = FALSE,
+  method = "color",
+  type = "upper",
+  diag = FALSE,
+  order = "hclust",
+  addrect = 3,
+  tl.cex = 0.7,                  # Larger font size since pruned grid is smaller
+  tl.col = "black",              # Black labels are easier to read than default red
+  tl.srt = 45,                   # Rotate labels
+  
+  col = colorRampPalette(c("#F7FBFF", "#6BAED6", "#08519C"))(200)
+)
 
 # 4. Embedded selection with random forest
 df_rf <- na.omit(df_train)
 
 set.seed(123)
 rf_modelo <- randomForest(GASTOFI_TOTAL ~ ., data = df_rf,
-                          importance = TRUE, ntree = 500)
+                          importance = TRUE, ntree = 150)
 
 importance(rf_modelo)
 varImpPlot(rf_modelo)
