@@ -3,8 +3,8 @@
 source("scripts/00_setup.R")
 
 # 1. Carga y unificación de datos
-train <- read_csv("data/raw/train.csv") %>% mutate(df_type = "train")
-test  <- read_csv("data/raw/test.csv") %>% mutate(df_type = "test")
+train <- read_csv("~/Downloads/train.csv") %>% mutate(df_type = "train")
+test  <- read_csv("~/Downloads/test.csv") %>% mutate(df_type = "test")
 
 datos <- bind_rows(train, test)
 
