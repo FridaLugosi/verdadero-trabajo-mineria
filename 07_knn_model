@@ -1,0 +1,58 @@
+library(caret)
+library(dplyr)
+
+target <- "LOG_GAST_OF_TOTAL"   # <- verifica que este sea el nombre real: names(datos_limpios)
+
+# 1. Conjuntos de datos
+training <- datos_limpios %>% filter(df_type == "train")
+testing  <- datos_limpios %>% filter(df_type == "test")
+
+training <- training%>%select(-GASTOFI_TOTAL)
+testing <- testing%>%select(-GASTOFI_TOTAL)
+# 2. Configuración del entrenamiento
+ctrl <- trainControl(method = "repeatedcv", number = 10, repeats = 3)
+
+models_list <- list()
+results_df  <- data.frame()
+
+# 3. Iteración sobre cada conjunto de variables
+for (set_name in names(sets)) {
+  
+  vars_set <- sets[[set_name]]
+  
+  train_sub <- training %>% select(all_of(c(target, vars_set)))
+  test_sub  <- testing  %>% select(all_of(c(target, vars_set)))
+  
+  set.seed(123)
+  model <- train(
+    as.formula(paste(target, "~ .")),
+    data       = train_sub,
+    method     = "knn",
+    preProcess = c("center", "scale"),
+    trControl  = ctrl,
+    metric     = "RMSE",
+    tuneLength = 10
+  )
+  
+  models_list[[set_name]] <- model
+  
+  predictions <- predict(model, newdata = test_sub)
+  
+  test_target <- test_sub[[target]]
+  rmse_test   <- sqrt(mean((test_target - predictions)^2))
+  mae_test    <- mean(abs(test_target - predictions))
+  
+  results_df <- rbind(results_df, data.frame(
+    Set           = set_name,
+    Num_Variables = length(vars_set),
+    Best_k        = model$bestTune$k,
+    CV_RMSE       = round(min(model$results$RMSE), 4),
+    Test_RMSE     = round(rmse_test, 4),
+    Test_MAE      = round(mae_test, 4)
+  ))
+}
+
+# 4. Tabla comparativa
+results_df <- results_df[order(results_df$Test_RMSE), ]
+print("--- COMPARATIVA DE MODELOS POR CONJUNTO DE VARIABLES ---")
+print(results_df)
