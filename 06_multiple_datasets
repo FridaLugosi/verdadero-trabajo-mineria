@@ -39,11 +39,12 @@ cat("Train rows:", nrow(train), "| Test rows:", nrow(test),
 # 1. VARIABLE GROUPS
 # ==============================================================================
 all_vars  <- names(X_all)
+vars_to_remove <- c("ANYO", "MES", "DESTESP", "GASTO_PAQ", "GRADO_SATISF", "FIDELIDAD_DEST", "MIEMV_15MAS", "MIEMV_15MENOS","PROVDEST")
+all_vars <- setdiff(all_vars, vars_to_remove)
 acti_vars <- grep("^ACTI_", all_vars, value = TRUE)
 
 # Known only AFTER the trip (derived from the expenditure breakdown or from satisfaction surveys)
-post_trip <- c(grep("^GASTO_", all_vars, value = TRUE),
-               "GRADO_SATISF", "FIDELIDAD_DEST")
+post_trip <- c(grep("^GASTO_", all_vars, value = TRUE))
 
 # The 16 variables proposed in the original analysis
 user_drop <- c("ACTI_RURALES", "ACTI_AVENTURA", "ACTI_GOLF", "GASTO_TRANS",
@@ -64,7 +65,7 @@ near_zero <- c("ACTI_RURALES", "ACTI_AVENTURA", "ACTI_GOLF", "ACTI_DEPOR",
 
 # Redundant: PROVDEST is nested in CCAADEST (Cramer's V = 1);
 # PAISNACIO is a function of NACION; PAISNAC is almost the same (V = 0.84)
-redundant <- c("PROVDEST", "PAISNACIO", "NACION")
+redundant <- c("PAISNACIO")
 
 # Small activity flags that DO show a consistent (small) positive signal
 acti_keep <- c("ACTI_PLAYA", "ACTI_CIUDADES", "ACTI_VISITASCULTU",
