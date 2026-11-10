@@ -30,8 +30,6 @@ flags_iqr    <- matrix(FALSE, nrow(df_num), length(vars), dimnames = list(NULL, 
 flags_hampel <- matrix(FALSE, nrow(df_num), length(vars), dimnames = list(NULL, vars))
 resumen      <- vector("list", length(vars))
 
-pdf("boxplots_outliers.pdf", width = 7, height = 5)
-
 for (i in seq_along(vars)) {
   v <- vars[i]
   x <- df_num[[v]]
