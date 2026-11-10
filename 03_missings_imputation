@@ -1,46 +1,38 @@
 library(mice)
 
-datos_limpios_sin <- datos_limpios %>% 
-  select(-c(ANYO, MES, MIEMV, DESTESP, GASTO_PAQ, MIEMV_15MAS, MIEMV_15MENOS, LOG_GAST_OF_TOTAL)) %>%
-  select(where(~ n_distinct(., na.rm = TRUE) > 1))  # Drops constant columns
+df <- datos_limpios %>%
+  select(-c(ANYO, MES, MIEMV, DESTESP, GASTO_PAQ, MIEMV_15MAS, MIEMV_15MENOS,
+            GASTOFI_TOTAL)) %>%                       # keep the LOG version
+  select(where(~ n_distinct(., na.rm = TRUE) > 1)) %>%
+  mutate(across(where(is.character), factor))
 
-# 1. Make sure types are right BEFORE imputing
-datos_limpios_sin$FIDELIDAD_DEST <- as.factor(datos_limpios_sin$FIDELIDAD_DEST)      # use factor(..., ordered = TRUE) if ordinal
-datos_limpios_sin$GRADO_SATISF   <- as.numeric(datos_limpios_sin$GRADO_SATISF)
+df$FIDELIDAD_DEST <- factor(df$FIDELIDAD_DEST)
+df$GRADO_SATISF   <- as.numeric(as.character(df$GRADO_SATISF))
 
-# 2. Inspect missingness
-md.pattern(datos_limpios_sin)          # confirms the two variables go missing together
-# optionally: naniar::vis_miss(df); naniar::mcar_test(df)
+str(df)
+table(df$FIDELIDAD_DEST, useNA = "ifany")
+table(df$GRADO_SATISF,   useNA = "ifany")
 
-# 3. Dry run to get default methods and predictor matrix
-ini  <- mice(datos_limpios_sin, maxit = 0)
+# dry run
+ini  <- mice(df, maxit = 0)
+ini$loggedEvents                      # anything dropped?
 meth <- ini$method
-pred <- ini$predictorMatrix
+pred <- quickpred(df, mincor = 0.1, minpuc = 0.3,
+                  include = "LOG_GAST_OF_TOTAL")      # always use the outcome
+pred[, intersect(c("df_type"), colnames(pred))] <- 0  # not a predictor (add ID cols too)
 
-# 4. Set methods
 meth["GRADO_SATISF"]   <- "pmm"
-meth["FIDELIDAD_DEST"] <- "polyreg"   # or "logreg" / "polr"
- 
-# 6. Impute
-imp <- mice(datos_limpios_sin,
-            m = 10,              # number of imputed datasets
-            maxit = 5,          # iterations
-            method = meth,
-            predictorMatrix = pred,
+meth["FIDELIDAD_DEST"] <- if (nlevels(df$FIDELIDAD_DEST) == 2) "logreg" else "polyreg"
+
+imp <- mice(df, m = 5, maxit = 10,
+            method = meth, predictorMatrix = pred,
+            ignore = df$df_type == "test",            # test rows don't shape the models
             seed = 123)
 
-# 7. Diagnostics
-plot(imp)                          # convergence: chains should mix with no trend
-densityplot(imp, ~ GRADO_SATISF)          # imputed vs observed distribution
-stripplot(imp, GRADO_SATISF ~ .imp, pch = 20)
-# for the categorical variable, compare proportions across imputations:
-# lapply(1:imp$m, function(i) prop.table(table(complete(imp, i)$cat_var)))
+imp$loggedEvents
+plot(imp)
+densityplot(imp, ~ GRADO_SATISF)
 
-                                              
-# 8. Analyze each dataset and pool with Rubin's rules
-predictors <- setdiff(names(datos_limpios_sin), "GASTOFI_TOTAL")
-form_str <- paste("GASTOFI_TOTAL ~", paste(predictors, collapse = " + "))
-
-fit    <- with(imp, lm(as.formula(form_str)))
-pooled <- pool(fit)
-summary(pooled, conf.int = TRUE)
+# categorical: observed vs imputed proportions
+prop.table(table(df$FIDELIDAD_DEST))
+lapply(1:3, function(i) prop.table(table(complete(imp, i)$FIDELIDAD_DEST)))
