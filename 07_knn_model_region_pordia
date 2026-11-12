@@ -1,0 +1,253 @@
+library(randomForest)
+library(caret)
+library(dplyr)
+library(doParallel)
+library(readr)
+
+# ---- Settings ----------------------------------------------------------------
+SEED           <- 2026
+RUN_IMPORTANCE <- TRUE     # step 2 takes a few minutes; set FALSE to skip
+MIN_IMP        <- 0.1      # min. mean relative MSE increase (%) to keep a variable
+TOP_K          <- 25       # size of the "top-k" set
+NTREE          <- 300
+K_FOLDS        <- 5
+
+set.seed(SEED)
+
+# ==============================================================================
+# 0. LOAD + PREPARE
+# ==============================================================================
+raw <- datos_limpios
+
+# Structural NAs 
+raw$GRADO_SATISF[is.na(raw$GRADO_SATISF)]     <- -1
+raw$FIDELIDAD_DEST[is.na(raw$FIDELIDAD_DEST)] <- "Sin dato"
+
+train <- raw[raw$df_type == "train", ]
+test  <- raw[raw$df_type == "test",  ]      # GASTOFI_TOTAL is NA here
+
+# Calculate target: daily expenditure on log scale
+train$GASTO_DIARIO     <- train$GASTOFI_TOTAL / pmax(train$NPERNOC, 1)
+train$LOG_GASTO_DIARIO <- log(train$GASTO_DIARIO)
+
+# Variables excluded from predictors:
+# - Identifiers (ID, df_type)
+# - Target & target derivatives (GASTOFI_TOTAL, LOG_GAST_OF_TOTAL, GASTO_DIARIO, LOG_GASTO_DIARIO)
+# - NPERNOC (excluded from feature matrix so model predicts pure daily cost)
+not_predictors <- c("ID", "df_type", "LOG_GAST_OF_TOTAL", "GASTOFI_TOTAL", 
+                    "GASTO_DIARIO", "LOG_GASTO_DIARIO", "NPERNOC")
+
+X_all <- train[, setdiff(names(train), not_predictors)]
+
+cat("Train rows:", nrow(train), "| Test rows:", nrow(test),
+    "| Candidate predictors:", ncol(X_all), "\n")
+
+# ==============================================================================
+# 1. VARIABLE GROUPS
+# ==============================================================================
+all_vars <- names(X_all)
+
+# Exclude structural/unwanted variables, including NPERNOC
+vars_to_remove <- c("ANYO", "MES", "DESTESP", "GASTO_PAQ", "GRADO_SATISF", 
+                    "FIDELIDAD_DEST", "MIEMV_15MAS", "MIEMV_15MENOS", "PROVDEST", "NPERNOC")
+all_vars  <- setdiff(all_vars, vars_to_remove)
+acti_vars <- grep("^ACTI_", all_vars, value = TRUE)
+
+# Known only AFTER the trip (derived from expenditure breakdown or surveys)
+post_trip <- c(grep("^GASTO_", all_vars, value = TRUE))
+
+# Proposed drop variables
+user_drop <- c("ACTI_RURALES", "ACTI_AVENTURA", "ACTI_GOLF", "GASTO_TRANS",
+               "PAGO_TRANS", "PAGO_ALOJA", "VIAJA_OTROSFAMILIARES",
+               "ACTI_DEPOR", "ACTI_GASTRO", "ACTI_OTROSDEPORTES",
+               "ACTI_JUEGOS", "ACTI_RELIGION",
+               "NACION", "URBA", "PAISNACIO", "MH")
+
+# Near zero importance variables
+near_zero <- c("ACTI_RURALES", "ACTI_AVENTURA", "ACTI_GOLF", "ACTI_DEPOR",
+               "ACTI_GASTRO", "ACTI_OTROSDEPORTES", "ACTI_JUEGOS",
+               "ACTI_RELIGION", "ACTI_CAZA", "ACTI_CABALLO", "ACTI_ESPECDEPOR",
+               "ACTI_RELAX", "ACTI_CONGRESOS", "ACTI_NAVEGA", "ACTI_DIVER",
+               "ACTI_TEMATICOS", "ACTI_ESPECULTU", "ACTI_OTRASCULTU",
+               "ACTI_OTROSNAUTICOS", "GASTO_TRANS", "PAGO_ALOJA", "PAGO_MANUT",
+               "VIAJA_OTROSFAMILIARES", "VIAJA_COMPTRABAJO", "PPAL_TRANSP_PAQ",
+               "PAQ_COMBEB", "NACION")
+
+# Redundant variables
+redundant <- c("PAISNACIO")
+
+# Minimal baseline (NPERNOC removed)
+core5 <- c("ALOJAPRIN", "TRANSPRIN", "PAISDEST", "TIPOVIAJ")
+
+# Helper to drop variables with warning
+drop_vars <- function(vars, drop) {
+  miss <- setdiff(drop, vars)
+  if (length(miss)) message("Note - not in data: ", paste(miss, collapse = ", "))
+  setdiff(vars, drop)
+}
+
+# ==============================================================================
+# 3. CANDIDATE VARIABLE SETS
+# ==============================================================================
+sets <- list(
+  S0_all               = all_vars,
+  S1_drop_original_16  = drop_vars(all_vars, user_drop),
+  S2_drop_near_zero    = drop_vars(all_vars, near_zero),
+  S3_drop_all_ACTI     = drop_vars(all_vars, acti_vars),
+  S4_pretrip           = drop_vars(all_vars, unique(c(near_zero, post_trip, redundant))),
+  S5_pretrip_core5     = core5
+)
+
+if (exists("imp") && !is.null(imp)) {
+  sets$S6_pretrip_topK <- head(imp$var, TOP_K)
+  sets$S7_pretrip_auto <- imp$var[imp$mean >= MIN_IMP & imp$lower > 0]
+}
+
+cat("\nVariables per set:\n")
+print(vapply(sets, length, integer(1)))
+
+# ==============================================================================
+# 4. MODEL TRAINING & PREDICTION WITH 70/30 STRATIFIED HOLDOUT
+# ==============================================================================
+target  <- "LOG_GASTO_DIARIO"   # Target is log daily expenditure
+cat_var <- "PAISDEST"           # Categorical grouping variable
+
+training <- datos_limpios %>% filter(df_type == "train")
+testing  <- datos_limpios %>% filter(df_type == "test")
+
+# Calculate daily target for training set
+training <- training %>% 
+  mutate(LOG_GASTO_DIARIO = log(GASTOFI_TOTAL / pmax(NPERNOC, 1))) %>%
+  select(-GASTOFI_TOTAL)
+
+testing <- testing %>% select(-GASTOFI_TOTAL)
+
+# Partition training set into 70% internal train and 30% internal validation (stratified by PAISDEST)
+set.seed(SEED)
+in_train <- createDataPartition(training[[cat_var]], p = 0.70, list = FALSE)
+
+train_internal <- training[in_train, ]
+val_internal   <- training[-in_train, ]
+
+regions <- unique(training[[cat_var]])
+
+ctrl <- trainControl(method = "repeatedcv", number = 5, repeats = 3, allowParallel = TRUE)
+
+models_by_region        <- list()
+test_predictions_by_set <- list()
+cv_results_df           <- data.frame()
+
+# Parallel processing setup
+cl <- makePSOCKcluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+for (set_name in names(sets)) {
+  
+  vars_set <- setdiff(sets[[set_name]], cat_var)
+  set_test_preds <- rep(NA_real_, nrow(testing))
+  
+  for (region in regions) {
+    
+    # Filter regional subsets for 70% train, 30% validation, and testing
+    train_region <- train_internal %>% 
+      filter(.data[[cat_var]] == region) %>% 
+      select(all_of(c(target, vars_set)))
+    
+    val_region <- val_internal %>% 
+      filter(.data[[cat_var]] == region) %>% 
+      select(all_of(c(target, vars_set)))
+    
+    test_region <- testing %>% 
+      filter(.data[[cat_var]] == region) %>% 
+      select(all_of(vars_set))
+    
+    test_indices <- which(testing[[cat_var]] == region)
+    
+    if (nrow(train_region) < 10) next
+    
+    set.seed(123)
+    model <- train(
+      as.formula(paste(target, "~ .")),
+      data       = train_region,
+      method     = "knn",
+      preProcess = c("zv", "center", "scale"),
+      trControl  = ctrl,
+      metric     = "RMSE",
+      tuneLength = 10
+    )
+    
+    model_key <- paste(set_name, region, sep = "__")
+    models_by_region[[model_key]] <- model
+    
+    # Store predictions for the test dataset
+    if (length(test_indices) > 0 && nrow(test_region) > 0) {
+      set_test_preds[test_indices] <- predict(model, newdata = test_region)
+    }
+    
+    # Compute holdout validation metrics on 30% regional subset against LOG_GASTO_DIARIO
+    val_metrics <- c(RMSE = NA_real_, MAE = NA_real_, Rsquared = NA_real_)
+    if (nrow(val_region) > 0) {
+      val_preds <- predict(model, newdata = val_region %>% select(-all_of(target)))
+      val_metrics <- postResample(pred = val_preds, obs = val_region[[target]])
+    }
+    
+    best_tune_idx <- which.min(model$results$RMSE)
+    
+    cv_results_df <- rbind(cv_results_df, data.frame(
+      Set           = set_name,
+      Region        = region,
+      Num_Variables = length(vars_set),
+      Train_N       = nrow(train_region),
+      Val_N         = nrow(val_region),
+      Best_k        = model$bestTune$k,
+      CV_RMSE       = round(model$results$RMSE[best_tune_idx], 4),
+      CV_MAE        = round(model$results$MAE[best_tune_idx], 4),
+      Val_RMSE      = round(val_metrics["RMSE"], 4),
+      Val_MAE       = round(val_metrics["MAE"], 4)
+    ))
+  }
+  
+  test_predictions_by_set[[set_name]] <- set_test_preds
+}
+
+stopCluster(cl)
+registerDoSEQ()
+
+# Summary evaluation
+print("--- DESGLOSE DE RENDIMIENTO POR REGION Y CONJUNTO DE VARIABLES ---")
+print(cv_results_df)
+
+weighted_summary <- cv_results_df %>%
+  filter(!is.na(Val_RMSE)) %>%
+  group_by(Set) %>%
+  summarise(
+    Total_Train_N     = sum(Train_N),
+    Total_Val_N       = sum(Val_N),
+    Weighted_CV_RMSE  = round(sum(CV_RMSE * Train_N) / sum(Train_N), 4),
+    Weighted_CV_MAE   = round(sum(CV_MAE * Train_N) / sum(Train_N), 4),
+    Weighted_Val_RMSE = round(sum(Val_RMSE * Val_N) / sum(Val_N), 4),
+    Weighted_Val_MAE  = round(sum(Val_MAE * Val_N) / sum(Val_N), 4)
+  ) %>%
+  arrange(Weighted_Val_RMSE)
+
+print("--- CLASIFICACION GENERAL PONDERADA POR CONJUNTO DE VARIABLES (VALIDACIÓN 30%) ---")
+print(weighted_summary)
+
+# ==============================================================================
+# 5. POST-PROCESSING & EXPORT
+# ==============================================================================
+best_set_name <- weighted_summary$Set[1]
+cat("\n--> Best performing variable set selected based on Validation RMSE:", best_set_name, "\n")
+
+# Extract predicted log daily expenditure for the unlabeled test set
+testing$pred_LOG_GASTO_DIARIO <- test_predictions_by_set[[best_set_name]]
+
+# 1. Back-transform log daily prediction to daily cost: exp(pred_LOG_GASTO_DIARIO)
+# 2. Multiply daily cost by NPERNOC to reconstruct total trip cost
+testing$pred_GASTO_DIARIO  <- exp(testing$pred_LOG_GASTO_DIARIO)
+testing$pred_GASTOFI_TOTAL <- testing$pred_GASTO_DIARIO * testing$NPERNOC
+
+output_df <- testing %>% select(ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
+
+write_csv(output_df, "~/Downloads/testing03.csv")
+message("File successfully exported to: ~/Downloads/testing03.csv")
