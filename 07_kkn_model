@@ -1,0 +1,137 @@
+library(caret)
+library(kknn)
+library(dplyr)
+library(readr)
+library(doParallel)
+
+# Clean up any leftover parallel workers from previous interrupted runs
+registerDoSEQ()
+
+target <- "LOG_GAST_OF_TOTAL"   # Target variable in training set
+
+# 1. Datasets setup
+datos_base <- datos_limpios %>% 
+  select(-c(GASTOFI_TOTAL, ANYO, MES, DESTESP, GASTO_PAQ, GRADO_SATISF, 
+            FIDELIDAD_DEST, MIEMV_15MAS, MIEMV_15MENOS, PROVDEST))
+
+training <- datos_base %>% filter(df_type == "train")
+testing  <- datos_base %>% filter(df_type == "test")
+
+# Partition training set: 70% internal train, 30% internal validation
+set.seed(123)
+in_train <- createDataPartition(training[[target]], p = 0.70, list = FALSE)
+
+train_internal <- training[in_train, ]
+val_internal   <- training[-in_train, ]
+
+# 2. Training configuration: 5-fold CV (3x faster than 5x3 repeatedcv)
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  savePredictions = "final",
+  allowParallel = TRUE
+)
+
+# Lean grid using fast Euclidean distance (distance = 2)
+# 9 combinations x 5 folds = 45 fits per set (down from 720)
+kknn_grid <- expand.grid(
+  kmax     = c(10, 20, 30),
+  distance = 2,
+  kernel   = c("rectangular", "triangular", "optimal")
+)
+
+models_list           <- list()
+val_predictions_list  <- list()
+test_predictions_list <- list()
+smearing_list         <- list()
+results_df            <- data.frame()
+
+# Cap workers at 4 to avoid copying large data across too many processes and thrashing RAM
+n_cores <- min(4, max(1, parallel::detectCores() - 1))
+cl <- makePSOCKcluster(n_cores)
+registerDoParallel(cl)
+on.exit({ try(stopCluster(cl), silent = TRUE); registerDoSEQ() }, add = TRUE)
+
+# 3. Iteration over variable sets
+for (set_name in names(sets)) {
+  t0 <- Sys.time()
+  cat(sprintf("[%s] Training set: %s (%d variables)...\n", 
+              format(t0, "%H:%M:%S"), set_name, length(sets[[set_name]])))
+  
+  vars_set <- sets[[set_name]]
+  
+  train_sub <- train_internal %>% select(all_of(c(target, vars_set))) %>% as.data.frame()
+  val_sub   <- val_internal   %>% select(all_of(vars_set)) %>% as.data.frame()
+  test_sub  <- testing        %>% select(all_of(vars_set)) %>% as.data.frame()
+  
+  set.seed(123)
+  model <- train(
+    as.formula(paste(target, "~ .")),
+    data       = train_sub,
+    method     = "kknn",
+    preProcess = c("zv", "center", "scale"),
+    trControl  = ctrl,
+    metric     = "RMSE",
+    tuneGrid   = kknn_grid
+  )
+  
+  models_list[[set_name]] <- model
+  
+  # Out-of-fold CV residuals for leak-free Duan's smearing bias correction
+  oof_residuals   <- model$pred$obs - model$pred$pred
+  smearing_factor <- mean(exp(oof_residuals))
+  smearing_list[[set_name]] <- smearing_factor
+  
+  # Predict on 30% validation set & final test set
+  val_preds  <- predict(model, newdata = val_sub)
+  test_preds <- predict(model, newdata = test_sub)
+  
+  val_predictions_list[[set_name]]  <- val_preds
+  test_predictions_list[[set_name]] <- test_preds
+  
+  # Metrics
+  best_tune_idx <- which.min(model$results$RMSE)
+  best_cv_rmse  <- model$results$RMSE[best_tune_idx]
+  
+  actual_val  <- val_internal[[target]]
+  val_metrics <- postResample(pred = val_preds, obs = actual_val)
+  
+  actual_val_orig <- exp(actual_val)
+  val_preds_orig  <- exp(val_preds) * smearing_factor
+  val_rmse_orig   <- sqrt(mean((actual_val_orig - val_preds_orig)^2))
+  
+  results_df <- rbind(results_df, data.frame(
+    Set           = set_name,
+    Num_Variables = length(vars_set),
+    Best_k        = model$bestTune$kmax,
+    Best_Distance = model$bestTune$distance,
+    Best_Kernel   = as.character(model$bestTune$kernel),
+    CV_RMSE_Log   = round(best_cv_rmse, 4),
+    Val_RMSE_Log  = round(val_metrics["RMSE"], 4),
+    Val_RMSE_Orig = round(val_rmse_orig, 2)
+  ))
+  
+  cat(sprintf("   -> Finished %s in %.1f sec | Val_RMSE_Orig: %.2f\n", 
+              set_name, as.numeric(difftime(Sys.time(), t0, units = "secs")), val_rmse_orig))
+}
+
+stopCluster(cl)
+registerDoSEQ()
+
+# 4. Comparative table sorted by original-scale Validation RMSE
+results_df <- results_df[order(results_df$Val_RMSE_Orig), ]
+print("--- COMPARATIVA DE MODELOS POR CONJUNTO DE VARIABLES (WEIGHTED KNN) ---")
+print(results_df)
+
+# 5. Predict final test set using the best model set
+best_set_name <- results_df$Set[1]
+best_smearing <- smearing_list[[best_set_name]]
+
+testing$pred_LOG_GAST_OF_TOTAL <- test_predictions_list[[best_set_name]]
+testing$pred_GASTOFI_TOTAL     <- exp(testing$pred_LOG_GAST_OF_TOTAL) * best_smearing
+
+output_df <- testing %>% select(ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
+
+# 6. Exportation
+write_csv(output_df, "~/Downloads/testing04.csv")
+message("File successfully exported to: ~/Downloads/testing04.csv")
