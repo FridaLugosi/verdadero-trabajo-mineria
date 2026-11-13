@@ -1,0 +1,195 @@
+library(caret)
+library(kknn)
+library(dplyr)
+library(readr)
+library(doParallel)
+
+# Clean up any leftover parallel workers from previous interrupted runs
+registerDoSEQ()
+
+target  <- "LOG_GAST_OF_TOTAL"   # Target variable
+cat_var <- "PAISDEST"            # Categorical grouping variable
+
+# 1. Datasets setup (keeps PAISDEST for regional splitting)
+datos_base <- datos_limpios %>% 
+  select(-c(GASTOFI_TOTAL, ANYO, MES, DESTESP, GASTO_PAQ, GRADO_SATISF, 
+            FIDELIDAD_DEST, MIEMV_15MAS, MIEMV_15MENOS, PROVDEST))
+
+training <- datos_base %>% filter(df_type == "train")
+testing  <- datos_base %>% filter(df_type == "test")
+
+# Stratified 70/30 split by PAISDEST (preserves regional proportions)
+set.seed(123)
+in_train <- createDataPartition(training[[cat_var]], p = 0.70, list = FALSE)
+
+train_internal <- training[in_train, ]
+val_internal   <- training[-in_train, ]
+
+regions <- unique(training[[cat_var]])
+
+# 2. Training configuration: 5-fold CV with out-of-fold predictions saved
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  savePredictions = "final",
+  allowParallel = TRUE
+)
+
+models_by_region             <- list()
+test_predictions_orig_by_set <- list()
+cv_results_df                <- data.frame()
+overall_summary_df           <- data.frame()
+
+# Cap workers at 4 to prevent RAM saturation
+n_cores <- min(4, max(1, parallel::detectCores() - 1))
+cl <- makePSOCKcluster(n_cores)
+registerDoParallel(cl)
+on.exit({ try(stopCluster(cl), silent = TRUE); registerDoSEQ() }, add = TRUE)
+
+# 3. Iteration over Variable Sets and PAISDEST Regions
+for (set_name in names(sets)) {
+  t0 <- Sys.time()
+  vars_set <- setdiff(sets[[set_name]], cat_var)
+  
+  cat(sprintf("[%s] Training set: %s (%d variables across %d regions)...\n", 
+              format(t0, "%H:%M:%S"), set_name, length(vars_set), length(regions)))
+  
+  # Vectors to assemble full validation and test predictions (original scale)
+  set_val_preds_orig  <- rep(NA_real_, nrow(val_internal))
+  set_test_preds_orig <- rep(NA_real_, nrow(testing))
+  
+  for (region in regions) {
+    
+    train_idx <- which(train_internal[[cat_var]] == region)
+    val_idx   <- which(val_internal[[cat_var]] == region)
+    test_idx  <- which(testing[[cat_var]] == region)
+    
+    train_region <- train_internal[train_idx, c(target, vars_set), drop = FALSE] %>% as.data.frame()
+    val_region   <- val_internal[val_idx, c(target, vars_set), drop = FALSE] %>% as.data.frame()
+    test_region  <- testing[test_idx, vars_set, drop = FALSE] %>% as.data.frame()
+    
+    if (nrow(train_region) < 10) next
+    
+    # Dynamically cap kmax so smaller PAISDEST regions never exceed 5-fold CV sample size
+    max_fold_k <- max(1, floor(nrow(train_region) * 0.8) - 1)
+    valid_kmax <- unique(pmin(c(10, 20, 30), max_fold_k))
+    
+    kknn_grid <- expand.grid(
+      kmax     = valid_kmax,
+      distance = 2,
+      kernel   = c("rectangular", "triangular", "optimal")
+    )
+    
+    # Train regional weighted-KNN model
+    set.seed(123)
+    model <- train(
+      as.formula(paste(target, "~ .")),
+      data       = train_region,
+      method     = "kknn",
+      preProcess = c("zv", "center", "scale"),
+      trControl  = ctrl,
+      metric     = "RMSE",
+      tuneGrid   = kknn_grid
+    )
+    
+    model_key <- paste(set_name, region, sep = "__")
+    models_by_region[[model_key]] <- model
+    
+    # Region-specific out-of-fold Duan's smearing factor
+    oof_residuals   <- model$pred$obs - model$pred$pred
+    smearing_factor <- mean(exp(oof_residuals))
+    
+    # Predict on test data for this region (re-transformed to original scale)
+    if (length(test_idx) > 0) {
+      test_preds_log <- predict(model, newdata = test_region)
+      set_test_preds_orig[test_idx] <- exp(test_preds_log) * smearing_factor
+    }
+    
+    # Evaluate on 30% regional validation holdout
+    val_rmse_log  <- NA_real_
+    val_mae_log   <- NA_real_
+    val_rmse_orig <- NA_real_
+    
+    if (length(val_idx) > 0) {
+      val_preds_log  <- predict(model, newdata = val_region[, vars_set, drop = FALSE])
+      val_preds_orig <- exp(val_preds_log) * smearing_factor
+      set_val_preds_orig[val_idx] <- val_preds_orig
+      
+      val_metrics   <- postResample(pred = val_preds_log, obs = val_region[[target]])
+      val_rmse_log  <- val_metrics["RMSE"]
+      val_mae_log   <- val_metrics["MAE"]
+      val_rmse_orig <- sqrt(mean((exp(val_region[[target]]) - val_preds_orig)^2))
+    }
+    
+    best_tune_idx <- which.min(model$results$RMSE)
+    
+    cv_results_df <- rbind(cv_results_df, data.frame(
+      Set           = set_name,
+      Region        = region,
+      Num_Variables = length(vars_set),
+      Train_N       = nrow(train_region),
+      Val_N         = length(val_idx),
+      Best_k        = model$bestTune$kmax,
+      Best_Kernel   = as.character(model$bestTune$kernel),
+      CV_RMSE_Log   = round(model$results$RMSE[best_tune_idx], 4),
+      Val_RMSE_Log  = round(val_rmse_log, 4),
+      Val_RMSE_Orig = round(val_rmse_orig, 2)
+    ))
+  }
+  
+  # Fallback for any rare test regions with < 10 training rows (prevents NAs)
+  if (any(is.na(set_test_preds_orig))) {
+    global_smearing <- mean(exp(train_internal[[target]] - mean(train_internal[[target]])))
+    set_test_preds_orig[is.na(set_test_preds_orig)] <- exp(mean(train_internal[[target]])) * global_smearing
+  }
+  
+  test_predictions_orig_by_set[[set_name]] <- set_test_preds_orig
+  
+  # Compute overall pooled original-scale validation RMSE across all evaluated regions
+  valid_eval <- !is.na(set_val_preds_orig)
+  overall_val_rmse_orig <- sqrt(mean((exp(val_internal[[target]][valid_eval]) - set_val_preds_orig[valid_eval])^2))
+  
+  overall_summary_df <- rbind(overall_summary_df, data.frame(
+    Set                   = set_name,
+    Num_Variables         = length(vars_set),
+    Evaluated_Val_N       = sum(valid_eval),
+    Overall_Val_RMSE_Orig = round(overall_val_rmse_orig, 2)
+  ))
+  
+  cat(sprintf("   -> Finished %s in %.1f sec | Overall Val_RMSE_Orig: %.2f\n", 
+              set_name, as.numeric(difftime(Sys.time(), t0, units = "secs")), overall_val_rmse_orig))
+}
+
+stopCluster(cl)
+registerDoSEQ()
+
+# 4. Regional Performance Summary
+print("--- DESGLOSE DE RENDIMIENTO POR REGION Y CONJUNTO DE VARIABLES ---")
+print(cv_results_df)
+
+# 5. Aggregate Summary combining Log-Scale Weighted Metrics & Exact Original-Scale RMSE
+weighted_summary <- cv_results_df %>%
+  filter(!is.na(Val_RMSE_Log)) %>%
+  group_by(Set) %>%
+  summarise(
+    Total_Train_N         = sum(Train_N),
+    Total_Val_N           = sum(Val_N),
+    Weighted_CV_RMSE_Log  = round(sum(CV_RMSE_Log * Train_N) / sum(Train_N), 4),
+    Weighted_Val_RMSE_Log = round(sum(Val_RMSE_Log * Val_N) / sum(Val_N), 4)
+  ) %>%
+  left_join(overall_summary_df %>% select(Set, Overall_Val_RMSE_Orig), by = "Set") %>%
+  arrange(Overall_Val_RMSE_Orig)
+
+print("--- CLASIFICACION GENERAL POR CONJUNTO DE VARIABLES (VALIDACIÓN 30%) ---")
+print(weighted_summary)
+
+# 6. Extract predictions of the top-performing variable set (already on original scale)
+best_set_name <- weighted_summary$Set[1]
+cat("\n--> Best performing variable set selected based on Original-Scale Val RMSE:", best_set_name, "\n")
+
+testing$pred_GASTOFI_TOTAL <- test_predictions_orig_by_set[[best_set_name]]
+output_df <- testing %>% select(ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
+
+# 7. Exportation
+write_csv(output_df, "~/Downloads/testing05.csv")
+message("File successfully exported to: ~/Downloads/testing05.csv")
