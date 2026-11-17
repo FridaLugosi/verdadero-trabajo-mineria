@@ -1,3 +1,7 @@
+
+# Removal variables 100%
+datos_limpios <- datos_limpios %>% select(-c(ANYO, MES, DEST_ESP MIEMV, GASTO_PAQ, FIDELIDAD_DEST, GRADO_SATISF))
+
 El grado de satisfacción y la fidelidad del viaje no puede ser una variable predicadora ya que es una variable que se pregunta a posterior.
 # puede que valga la pena mantenerla en el modelo ya que puede reducir el RMSE de manera artificial.
 
