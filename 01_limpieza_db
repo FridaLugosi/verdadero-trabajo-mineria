@@ -132,6 +132,11 @@ datos_limpios <- datos_limpios %>%
   mutate(
     LOG_GAST_OF_TOTAL = if_else(df_type == "train", log1p(GASTOFI_TOTAL), NA_real_)
   )
+datos_limpios <- datos_limpios %>%
+  mutate(
+    LOG_NPERNOC = log1p(NPERNOC)
+  )
+
 #Transformación a factor
 vars_no_factor <- c(
   "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC", 
