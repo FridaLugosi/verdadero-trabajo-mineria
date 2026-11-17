@@ -51,7 +51,34 @@ corrplot(
   col = colorRampPalette(c("#F7FBFF", "#6BAED6", "#08519C"))(200)
 )
 
-# 4. Embedded selection with random forest
+
+#VARIABLE SELECTION -------------------------------------------------------
+##filters
+library("FSinR")
+
+# Método tipo filtro MDLC (Minimum-Description_Length-Criterion)
+evaluador <- filterEvaluator("MDLC")
+
+# Se genera el algoritmo de búsqueda
+buscador <- searchAlgorithm("sequentialForwardSelection")
+
+# Se implementa el proceso, pasando a la función los dos parámetros anteriores
+resultados <- featureSelection(df_train, "price_bin", buscador, evaluador)
+
+# Se muestran los resultados
+resultados$bestFeatures
+resultados$bestValue
+
+##wrappers
+# Se fijan los parámetros
+evaluador <- wrapperEvaluator("rpart1SE")
+buscador <- searchAlgorithm("sequentialForwardSelection")
+# Se evalúan sobre Madrid_Sale_sample_na
+results <- featureSelection(df_train, "price_bin", buscador, evaluador)
+resultados$bestFeatures
+resultados$bestValue
+
+##embedinggs
 df_rf <- na.omit(df_train)
 
 set.seed(123)
