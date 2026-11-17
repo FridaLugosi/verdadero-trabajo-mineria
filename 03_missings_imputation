@@ -1,8 +1,7 @@
 library(mice)
 
 df <- datos_limpios %>%
-  select(-c(ANYO, MES, MIEMV, DESTESP, GASTO_PAQ, MIEMV_15MAS, MIEMV_15MENOS,
-            GASTOFI_TOTAL)) %>%                       # keep the LOG version
+  select(-c(GASTOFI_TOTAL)) %>%                       # keep the LOG version
   select(where(~ n_distinct(., na.rm = TRUE) > 1)) %>%
   mutate(across(where(is.character), factor))
 
