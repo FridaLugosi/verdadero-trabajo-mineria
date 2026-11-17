@@ -1,0 +1,124 @@
+library(caret)
+library(dplyr)
+library(readr)
+library(doParallel)
+library(rpart)
+
+# 1. Custom Accuracy Function (from your original code)
+accuracy <- function(pred, obs, na.rm = FALSE, tol = sqrt(.Machine$double.eps)) {
+  err <- obs - pred     
+  if(na.rm) {
+    is.a <- !is.na(err)
+    err <- err[is.a]
+    obs <- obs[is.a]
+  }  
+  perr <- 100*err/pmax(obs, tol)  
+  return(c(
+    me = mean(err),           
+    rmse = sqrt(mean(err^2)), 
+    mae = mean(abs(err)),     
+    mpe = mean(perr),         
+    mape = mean(abs(perr))   
+  ))
+}
+
+# 2. Datasets setup
+target <- "LOG_GAST_OFI_TOTAL"   # Target variable
+
+# Assuming your data has a 'df_type' column like your second code. 
+# If it doesn't, you can replace this with a standard 80/20 train/test split.
+training <- datos %>% filter(df_type == "train")
+testing  <- datos %>% filter(df_type == "test")
+
+# Partition training set: 70% internal train, 30% internal validation
+set.seed(123)
+in_train <- createDataPartition(training[[target]], p = 0.70, list = FALSE)
+
+train_internal <- training[in_train, ]
+val_internal   <- training[-in_train, ]
+
+# 3. Training configuration
+ctrl <- trainControl(method = "repeatedcv", number = 5, repeats = 3, allowParallel = TRUE)
+models_list           <- list()
+val_predictions_list  <- list()
+test_predictions_list <- list()
+results_df            <- data.frame()
+
+# Parallel processing setup
+cl <- makePSOCKcluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+# NOTE: Make sure 'sets' is defined before this loop (e.g., list of variable name vectors)
+# sets <- list(set1 = c("rm", "lstat"), set2 = c("rm", "lstat", "ptratio", "tax"), ...)
+
+# 4. Iteration over variable sets
+for (set_name in names(sets)) {
+  
+  vars_set <- sets[[set_name]]
+  
+  # Select target + predictors for internal train; predictors for validation & testing
+  train_sub <- train_internal %>% select(all_of(c(target, vars_set)))
+  val_sub   <- val_internal   %>% select(all_of(vars_set))
+  test_sub  <- testing        %>% select(all_of(vars_set))
+  
+  set.seed(123)
+  # Using 'rpart' (CART trees) which is caret's standard for regression trees.
+  # tuneLength = 10 automatically searches for the optimal pruning (Complexity Parameter - cp)
+  model <- train(
+    as.formula(paste(target, "~ .")),
+    data       = train_sub,
+    method     = "rpart", 
+    trControl  = ctrl,
+    metric     = "RMSE",
+    tuneLength = 10 
+  )
+  
+  models_list[[set_name]] <- model
+  
+  # Predict on 30% validation set 
+  val_preds <- predict(model, newdata = val_sub)
+  val_predictions_list[[set_name]] <- val_preds
+  
+  # Predict on final test set
+  test_preds <- predict(model, newdata = test_sub)
+  test_predictions_list[[set_name]] <- test_preds
+  
+  # Extract cross-validation performance metrics from internal train
+  best_tune_idx <- which.min(model$results$RMSE)
+  best_cv_rmse  <- model$results$RMSE[best_tune_idx]
+  best_cv_mae   <- model$results$MAE[best_tune_idx]
+  best_cp       <- model$bestTune$cp # The pruning parameter chosen
+  
+  # Compute holdout performance metrics using your custom accuracy function
+  actual_val  <- val_internal[[target]]
+  val_metrics <- accuracy(pred = val_preds, obs = actual_val)
+  
+  results_df <- rbind(results_df, data.frame(
+    Set           = set_name,
+    Num_Variables = length(vars_set),
+    Best_CP       = round(best_cp, 5),
+    CV_RMSE       = round(best_cv_rmse, 4),
+    CV_MAE        = round(best_cv_mae, 4),
+    Val_RMSE      = round(val_metrics["rmse"], 4),
+    Val_MAE       = round(val_metrics["mae"], 4),
+    Val_MAPE      = round(val_metrics["mape"], 4)
+  ))
+}
+
+stopCluster(cl)
+registerDoSEQ()
+
+# 5. Comparative table sorted by 30% Validation RMSE
+results_df <- results_df[order(results_df$Val_RMSE), ]
+print("--- TREE MODELS COMPARISON BY VARIABLE SET (CV & VALIDATION) ---")
+print(results_df)
+
+# 6. Predict final test set using the best model set based on validation performance
+best_set_name <- results_df$Set[1]
+testing$pred_medv <- test_predictions_list[[best_set_name]]
+
+# Exporting (assuming you have an ID column in your dataset)
+output_df <- testing %>% select(ID, pred_medv)
+
+write_csv(output_df, "~/Downloads/testing_medv_trees.csv")
+message("File successfully exported to: ~/Downloads/testing07.csv")
