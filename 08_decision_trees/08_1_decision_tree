@@ -23,12 +23,12 @@ accuracy <- function(pred, obs, na.rm = FALSE, tol = sqrt(.Machine$double.eps)) 
 }
 
 # 2. Datasets setup
-target <- "LOG_GAST_OFI_TOTAL"   # Target variable
+target <- "LOG_GAST_OF_TOTAL"   # Target variable
 
 # Assuming your data has a 'df_type' column like your second code. 
 # If it doesn't, you can replace this with a standard 80/20 train/test split.
-training <- datos %>% filter(df_type == "train")
-testing  <- datos %>% filter(df_type == "test")
+training <- datos_limpios %>% filter(df_type == "train")
+testing  <- datos_limpios %>% filter(df_type == "test")
 
 # Partition training set: 70% internal train, 30% internal validation
 set.seed(123)
@@ -122,3 +122,5 @@ output_df <- testing %>% select(ID, pred_medv)
 
 write_csv(output_df, "~/Downloads/testing07.csv")
 message("File successfully exported to: ~/Downloads/testing07.csv")
+
+
