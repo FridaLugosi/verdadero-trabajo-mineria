@@ -1,0 +1,151 @@
+library(caret)
+library(dplyr)
+library(readr)
+library(doParallel)
+library(rpart)
+
+# 1. Custom Accuracy Function (from your tree implementation)
+accuracy <- function(pred, obs, na.rm = FALSE, tol = sqrt(.Machine$double.eps)) {
+  err <- obs - pred     
+  if(na.rm) {
+    is.a <- !is.na(err)
+    err <- err[is.a]
+    obs <- obs[is.a]
+  }  
+  perr <- 100*err/pmax(obs, tol)  
+  return(c(
+    me = mean(err),           
+    rmse = sqrt(mean(err^2)), 
+    mae = mean(abs(err)),     
+    mpe = mean(perr),         
+    mape = mean(abs(perr))
+    ))
+}
+
+target  <- "LOG_GAST_OF_TOTAL"   # Target variable
+cat_var <- "PAISDEST"            # Categorical grouping variable
+
+# 2. Datasets setup
+datos_base <- datos_limpios %>% select(-GASTOFI_TOTAL)
+
+training <- datos_base %>% filter(df_type == "train")
+testing  <- datos_base %>% filter(df_type == "test")
+
+# Stratified 70/30 split by PAISDEST (ensures 70/30 proportions within each region)
+set.seed(123)
+in_train <- createDataPartition(training[[cat_var]], p = 0.70, list = FALSE)
+
+train_internal <- training[in_train, ]
+val_internal   <- training[-in_train, ]
+
+regions <- unique(training[[cat_var]])
+
+# 3. Training configuration
+ctrl <- trainControl(method = "repeatedcv", number = 5, repeats = 3, allowParallel = TRUE)
+
+models_by_region        <- list()
+test_predictions_by_set <- list()
+cv_results_df           <- data.frame()
+
+# Parallel processing setup
+cl <- makePSOCKcluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+# 4. Iteration over Variable Sets and PAISDEST Regions
+for (set_name in names(sets)) {
+  
+  vars_set <- setdiff(sets[[set_name]], cat_var)
+  
+  # Temporary vector to hold test predictions for all regions in this variable set
+  set_test_preds <- rep(NA_real_, nrow(testing))
+  
+  for (region in regions) {
+    
+    # Filter regional subsets
+    train_region <- train_internal %>% 
+      filter(.data[[cat_var]] == region) %>% 
+      select(all_of(c(target, vars_set)))
+    
+    val_region <- val_internal %>% 
+      filter(.data[[cat_var]] == region) %>% 
+      select(all_of(c(target, vars_set)))
+    
+    test_region <- testing %>% 
+      filter(.data[[cat_var]] == region) %>% 
+      select(all_of(vars_set))
+    
+    test_indices <- which(testing[[cat_var]] == region)
+    
+    # Skip region if there isn't enough data for CV
+    if (nrow(train_region) < 10) next
+    
+    # Train regional Tree (rpart) on 70% internal regional data
+    set.seed(123)
+    model <- train(
+      as.formula(paste(target, "~ .")),
+      data       = train_region,
+      method     = "rpart",                      # Using decision trees
+      preProcess = "zv",                         # Trees don't need center/scale, just zero-variance removal
+      trControl  = ctrl,
+      metric     = "RMSE",
+      tuneLength = 10                            # Automatically tests 10 different complexity parameters (CP)
+    )
+    
+    model_key <- paste(set_name, region, sep = "__")
+    models_by_region[[model_key]] <- model
+    
+    # Predict on test data for this region
+    if (length(test_indices) > 0 && nrow(test_region) > 0) {
+      set_test_preds[test_indices] <- predict(model, newdata = test_region)
+    }
+    
+    # Evaluate model on 30% regional internal validation holdout
+    # Initiating fallback NAs if val_region is empty
+    val_metrics <- c(rmse = NA_real_, mae = NA_real_, mape = NA_real_, r.squared = NA_real_)
+    
+    if (nrow(val_region) > 0) {
+      val_preds <- predict(model, newdata = val_region %>% select(-all_of(target)))
+      val_metrics <- accuracy(pred = val_preds, obs = val_region[[target]])
+    }
+    
+    # Extract best CV metrics from 70% training fold
+    best_tune_idx <- which.min(model$results$RMSE)
+    
+    cv_results_df <- rbind(cv_results_df, data.frame(
+      Set           = set_name,
+      Region        = region,
+      Num_Variables = length(vars_set),
+      Train_N       = nrow(train_region),
+      Val_N         = nrow(val_region),
+      Best_CP       = round(model$bestTune$cp, 5), # Storing the optimal pruning parameter
+      CV_RMSE       = round(model$results$RMSE[best_tune_idx], 4),
+      CV_MAE        = round(model$results$MAE[best_tune_idx], 4),
+      Val_RMSE      = round(val_metrics["rmse"], 4),
+      Val_MAE       = round(val_metrics["mae"], 4),
+      Val_MAPE      = round(val_metrics["mape"], 4)
+    ))
+  }
+  
+  # Save full test set predictions for this variable set
+  test_predictions_by_set[[set_name]] <- set_test_preds
+}
+
+stopCluster(cl)
+registerDoSEQ()
+
+# 5. Regional Performance Summary
+print("--- CLASIFICACION GENERAL PONDERADA POR CONJUNTO DE VARIABLES (VALIDACIÓN 30%) ---")
+print(weighted_summary)
+
+# 7. Extract predictions of the top-performing variable set & convert back to original scale
+best_set_name <- weighted_summary$Set[1]
+cat("\n--> Best performing variable set selected based on Validation RMSE:", best_set_name, "\n")
+
+testing$pred_LOG_GAST_OF_TOTAL <- test_predictions_by_set[[best_set_name]]
+testing$pred_GASTOFI_TOTAL     <- exp(testing$pred_LOG_GAST_OF_TOTAL)
+
+output_df <- testing %>% select(ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
+
+# 8. Exportation
+write_csv(output_df, "~/Downloads/testing08.csv")
+message("File successfully exported to: ~/Downloads/testing08.csv")
