@@ -8,3 +8,4 @@ What the GASTO_* variables seem to be. Each is a Sí/No flag for whether the tra
 	-GASTO_BAREST and GASTO_ACT aren’t knowable in advance. They describe behaviour during the trip.
 	-GASTO_TRANS is odd. The 72 trips with “No” have a higher average spend (€1,477 against €497), probably because transport was bundled into a package.
 
+TAMAMU es una variable irrelevante ya que URBA agrupa las categorias de tamamu en menos categorias
