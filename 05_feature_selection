@@ -3,7 +3,7 @@ library(corrplot)
 library(vcd)
 library(randomForest)
 
-datos_limpios_sin <- datos_limpios_sin %>% select(-c(ID))
+datos_limpios_sin <- datos_limpios %>% select(-c(ID))
 
 # 1. Split first, then explore only the training data
 df_train <- datos_limpios_sin %>%
@@ -21,6 +21,7 @@ df_cat <- df_train %>%
   select(where(is.factor)) %>%
   select(where(~ nlevels(droplevels(.x)) > 1))   # drop single-level factors
 
+library(vcd)
 cramer_mat <- sapply(df_cat, function(x)
   sapply(df_cat, function(y)
     suppressWarnings(assocstats(table(x, y))$cramer)))
@@ -54,16 +55,15 @@ corrplot(
 
 #VARIABLE SELECTION -------------------------------------------------------
 ##filters
+install.packages("FSinR")
 library("FSinR")
-
-# Método tipo filtro MDLC (Minimum-Description_Length-Criterion)
-evaluador <- filterEvaluator("MDLC")
-
-# Se genera el algoritmo de búsqueda
+evaluador <- filterEvaluator("determinationCoefficient")
 buscador <- searchAlgorithm("sequentialForwardSelection")
+df_train2 <- df_train %>%
+  select(-c(LOG_GAST_OF_TOTAL, LOG_NPERNOC)) %>%
+  select(where(~ is.numeric(.) || is.logical(.))) 
 
-# Se implementa el proceso, pasando a la función los dos parámetros anteriores
-resultados <- featureSelection(df_train, "price_bin", buscador, evaluador)
+resultados <- featureSelection(df_train2, "GASTOFI_TOTAL", buscador, evaluador)
 
 # Se muestran los resultados
 resultados$bestFeatures
@@ -73,10 +73,11 @@ resultados$bestValue
 # Se fijan los parámetros
 evaluador <- wrapperEvaluator("rpart1SE")
 buscador <- searchAlgorithm("sequentialForwardSelection")
-# Se evalúan sobre Madrid_Sale_sample_na
-results <- featureSelection(df_train, "price_bin", buscador, evaluador)
-resultados$bestFeatures
-resultados$bestValue
+df_train2 <- df_train %>%
+  select(-c(LOG_GAST_OF_TOTAL, LOG_NPERNOC)) 
+results <- featureSelection(df_train2, "GASTOFI_TOTAL", buscador, evaluador)
+results$bestFeatures
+results$bestValue
 
 ##embedinggs
 df_rf <- na.omit(df_train)
