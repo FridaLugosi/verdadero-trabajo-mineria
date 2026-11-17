@@ -144,5 +144,5 @@ datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
 colSums(is.na(datos_limpios))
 
 # 3. Exportación
-write_csv(datos_limpios, "data/processed/datos_limpios.csv")
-message("Datos limpios exportados a data/processed/datos_limpios.csv")
+write_csv(datos_limpios, "~/Downloads/datos_limpios.csv")
+message("Datos limpios exportados a ~/Downloads/datos_limpios.csv")
