@@ -17,3 +17,6 @@ PAISDEST, NPERNOC, NESTR_PPAL, RESERV_ALOJA, VIAJA_COMPTRABAJO, ACTI_GOLF, ACTI_
 NPERNOC, PAISDEST, ALOJAPRIN, TIPOVIAJ, RESERV_ALOJA, ANT_ALOJA, PROVDEST, CCAA_RESIDENCIA, MOTIV, ANT_TRANSP determinant variables explored through randomForest
 
 URBA es una variable irrelevante ya que TAMAMU dicen las misma información pero TAMAMU con más categorias.
+
+Se ha transformado la variable pernocationes a logaritmo.
+Se ha generado una nueva variable que es el ratio de menores en el viaje
