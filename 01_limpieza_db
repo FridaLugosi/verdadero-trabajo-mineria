@@ -136,6 +136,10 @@ datos_limpios <- datos_limpios %>%
   mutate(
     LOG_NPERNOC = log1p(NPERNOC)
   )
+datos_limpios <- datos_limpios %>%
+  mutate(
+    ratio_menor = MIEMV_15MENOS/MIEMV
+  )
 
 #Transformación a factor
 vars_no_factor <- c(
@@ -149,7 +153,7 @@ datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
 colSums(is.na(datos_limpios))
 
 # Removal variables 100%
-datos_limpios <- datos_limpios %>% select(-c(ANYO, MES, DESTESP, MIEMV, GASTO_PAQ, FIDELIDAD_DEST, GRADO_SATISF))
+datos_limpios <- datos_limpios %>% select(-c(ANYO, MES, DESTESP, MIEMV_15MENOS, MIEMV_15MAS, GASTO_PAQ, FIDELIDAD_DEST, GRADO_SATISF))
 
 # 3. Exportación
 write_csv(datos_limpios, "~/Downloads/datos_limpios.csv")
