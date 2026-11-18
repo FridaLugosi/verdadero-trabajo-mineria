@@ -16,3 +16,4 @@ TAMAMU es una variable irrelevante ya que URBA agrupa las categorias de tamamu e
 
 
 NPERNOC, MIEMV_15MAS, MIEMV_15MENOS, EDAD, MH are the important numeric variables
+PAISDEST, NPERNOC, NESTR_PPAL, RESERV_ALOJA, VIAJA_COMPTRABAJO, ACTI_GOLF, ACTI_CIUDADES, MIEMV_15MENOS, SEXO, ECIVIL are the more important categorical variables
