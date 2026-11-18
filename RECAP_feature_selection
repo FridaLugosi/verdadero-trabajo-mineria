@@ -12,9 +12,8 @@ What the GASTO_* variables seem to be. Each is a Sí/No flag for whether the tra
 	-GASTO_BAREST and GASTO_ACT aren’t knowable in advance. They describe behaviour during the trip.
 	-GASTO_TRANS is odd. The 72 trips with “No” have a higher average spend (€1,477 against €497), probably because transport was bundled into a package.
 
-TAMAMU es una variable irrelevante ya que URBA agrupa las categorias de tamamu en menos categorias
-
-
 NPERNOC, MIEMV_15MAS, MIEMV_15MENOS, EDAD, MH are the important numeric variables
 PAISDEST, NPERNOC, NESTR_PPAL, RESERV_ALOJA, VIAJA_COMPTRABAJO, ACTI_GOLF, ACTI_CIUDADES, MIEMV_15MENOS, SEXO, ECIVIL are the more important categorical variables
 NPERNOC, PAISDEST, ALOJAPRIN, TIPOVIAJ, RESERV_ALOJA, ANT_ALOJA, PROVDEST, CCAA_RESIDENCIA, MOTIV, ANT_TRANSP determinant variables explored through randomForest
+
+URBA es una variable irrelevante ya que TAMAMU dicen las misma información pero TAMAMU con más categorias.
