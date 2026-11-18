@@ -70,17 +70,35 @@ resultados$bestFeatures
 resultados$bestValue
 
 ##wrappers
-# Se fijan los parámetros
-evaluador <- wrapperEvaluator("rpart1SE")
-buscador <- searchAlgorithm("sequentialForwardSelection")
 df_train2 <- df_train %>%
-  select(-c(LOG_GAST_OF_TOTAL, LOG_NPERNOC)) 
-results <- featureSelection(df_train2, "GASTOFI_TOTAL", buscador, evaluador)
+  select(-any_of(c("LOG_GAST_OF_TOTAL", "LOG_NPERNOC"))) %>%
+  select(where(~ !(is.character(.) || is.factor(.)) || length(unique(.)) <= 50)) %>%
+  na.omit() %>%
+  mutate(across(where(~ is.character(.) || is.factor(.)),
+                ~ fct_lump_n(as.factor(.), n = 8))) %>%
+  droplevels()
+
+evaluador <- wrapperEvaluator(
+  "rpart1SE",
+  resamplingParams = list(method = "cv", number = 5)
+)
+buscador <- searchAlgorithm(
+  "sequentialForwardSelection",
+  params = list(stop = TRUE, stopCriterion = 10)
+)
+system.time({
+  results <- featureSelection(df_clean, "GASTOFI_TOTAL", buscador, evaluador)
+})
 results$bestFeatures
 results$bestValue
 
 ##embedinggs
-df_rf <- na.omit(df_train)
+df_rf <- df_train %>%
+  select(-any_of(c("LOG_GAST_OF_TOTAL", "LOG_NPERNOC")), -starts_with("GASTO_")) %>%
+  na.omit() %>%
+  mutate(across(where(~ is.character(.) || is.factor(.)),
+                ~ fct_lump_n(as.factor(.), n = 50))) %>%
+  droplevels()
 
 set.seed(123)
 rf_modelo <- randomForest(GASTOFI_TOTAL ~ ., data = df_rf,
