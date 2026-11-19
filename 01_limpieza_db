@@ -173,6 +173,16 @@ datos_limpios <- datos_limpios %>%
 )%>%
 select(-c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ)
 
+work_motivs <- c(
+  "Desplazamiento al centro de trabajo",
+  "Otros motivos profesionales (asistencia a reuniones, …)",
+  "Congresos, ferias y convenciones"
+)
+datos_limpios <-  datos_limpios %>% mutate(
+  VIAJE_TRABAJO = MOTIV %in% work_motivs 
+)
+
+
 #Transformación a factor
 vars_no_factor <- c(
   "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC", 
