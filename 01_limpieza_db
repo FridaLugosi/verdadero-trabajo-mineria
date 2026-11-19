@@ -141,6 +141,18 @@ datos_limpios <- datos_limpios %>%
     ratio_menor = MIEMV_15MENOS/MIEMV
   )
 
+aloj_no_mercado <- c(
+  "Vivienda en propiedad",
+  "Viviendas de familiares, amigos o empresa cedidas gratuitamente",
+  "Viviendas de uso compartido (multipropiedad)",
+  "Viviendas intercambiadas",
+  "Otros alojamientos no de mercado"
+)
+
+df$ALOJ_MERCADO <- factor(
+  ifelse(df$ALOJAPRIN %in% aloj_no_mercado, "No_mercado", "Mercado")
+)
+
 #Transformación a factor
 vars_no_factor <- c(
   "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC", 
