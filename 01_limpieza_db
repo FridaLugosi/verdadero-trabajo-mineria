@@ -149,14 +149,15 @@ aloj_no_mercado <- c(
   "Otros alojamientos no de mercado"
 )
 
-df$ALOJ_MERCADO <- factor(
-  ifelse(df$ALOJAPRIN %in% aloj_no_mercado, "No_mercado", "Mercado")
+datos_limpios$ALOJ_MERCADO <- factor(
+  ifelse(datos_limpios$ALOJAPRIN %in% aloj_no_mercado, "No_mercado", "Mercado")
 )
 
 #Transformación a factor
 vars_no_factor <- c(
   "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC", 
-  "MIEMV", "MIEMV_15MAS", "MIEMV_15MENOS", "MH", "ID", "df_type", "ANYO"
+  "MIEMV", "MIEMV_15MAS", "MIEMV_15MENOS", "MH", "ID", "df_type", "ANYO",
+  "LOG_NPERNOC", "ratio_menor"
 )
 vars_a_factor <- setdiff(names(datos_limpios), vars_no_factor)
 datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
