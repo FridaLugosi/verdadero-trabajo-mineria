@@ -21,8 +21,7 @@ URBA es una variable irrelevante ya que TAMAMU dicen las misma información pero
 Se ha transformado la variable pernocationes a logaritmo.
 Se ha generado una nueva variable que es el ratio de menores en el viaje
 Se ha generado una nueva variable que engloba los alojaminetos donde se paga y los que no.
+Se han generado dos variables nuevas, una el valor númerico aproximado del adelanto de reserva y la otra la label de esta
 
-
-puntos a mirar: 
-	-booking time convertir a numerico
+puntos a mirar:
 	-acitividades agroupacion
