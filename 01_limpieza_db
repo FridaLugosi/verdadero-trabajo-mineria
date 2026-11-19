@@ -148,16 +148,36 @@ aloj_no_mercado <- c(
   "Viviendas intercambiadas",
   "Otros alojamientos no de mercado"
 )
-
 datos_limpios$ALOJ_MERCADO <- factor(
   ifelse(datos_limpios$ALOJAPRIN %in% aloj_no_mercado, "No_mercado", "Mercado")
 )
+
+ant_map <- c(
+  "En el mismo día" = 0,
+  "de 2 a 7 días"   = 4.5,
+  "de 8 a 15 días"  = 11.5,
+  "de 16 a 30 días" = 23,
+  "de 31 a 90 días" = 60,
+  "Más de 3 meses"  = 120
+)
+datos_limpios <- datos_limpios %>%
+  mutate(
+    across(
+      c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ),
+      list(
+        ANT_DIAS = ~ coalesce(unname(ant_map[as.character(.x)]), 0),
+        ANT_LABEL   = ~ factor(if_else(as.character(.x) %in% names(ant_map),
+                                "Reservado", as.character(.x)))
+      )
+  )
+)%>%
+select(-c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ)
 
 #Transformación a factor
 vars_no_factor <- c(
   "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC", 
   "MIEMV", "MIEMV_15MAS", "MIEMV_15MENOS", "MH", "ID", "df_type", "ANYO",
-  "LOG_NPERNOC", "ratio_menor"
+  "LOG_NPERNOC", "ratio_menor", "ANT_DIAS"
 )
 vars_a_factor <- setdiff(names(datos_limpios), vars_no_factor)
 datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
