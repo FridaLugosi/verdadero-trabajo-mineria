@@ -24,8 +24,5 @@ Se ha generado una nueva variable que engloba los alojaminetos donde se paga y l
 Se han generado dos variables nuevas, una el valor númerico aproximado del adelanto de reserva y la otra la label de esta
 
 We've generated a flag for employer paid travel.
-- We've done the groupping for the Viaja_* variables to perfil_gupo which 
-- We've generated money category activities.
+We've generated money category activities.
 
-puntos a mirar:
-	-acitividades agroupacion
