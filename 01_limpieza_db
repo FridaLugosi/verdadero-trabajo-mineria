@@ -133,7 +133,8 @@ datos_limpios <- datos_limpios %>%
     LOG_GAST_OF_TOTAL = if_else(df_type == "train", log1p(GASTOFI_TOTAL), NA_real_),
     LOG_NPERNOC       = log1p(NPERNOC),
     ratio_menor       = MIEMV_15MENOS / MIEMV,
-    SPEND_PPERSON     = GASTOFI_TOTAL / MIEMV
+    SPEND_PPERSON     = GASTOFI_TOTAL / MIEMV,
+    SPEND_PNIGHT      = log(GASTOFI_TOTAL / NPERNOC)
   )
 
 aloj_no_mercado <- c(
