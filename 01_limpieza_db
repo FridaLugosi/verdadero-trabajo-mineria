@@ -130,15 +130,10 @@ datos_limpios <- datos_limpios %>%
 #Nueva variable del gasto
 datos_limpios <- datos_limpios %>%
   mutate(
-    LOG_GAST_OF_TOTAL = if_else(df_type == "train", log1p(GASTOFI_TOTAL), NA_real_)
-  )
-datos_limpios <- datos_limpios %>%
-  mutate(
-    LOG_NPERNOC = log1p(NPERNOC)
-  )
-datos_limpios <- datos_limpios %>%
-  mutate(
-    ratio_menor = MIEMV_15MENOS/MIEMV
+    LOG_GAST_OF_TOTAL = if_else(df_type == "train", log1p(GASTOFI_TOTAL), NA_real_),
+    LOG_NPERNOC       = log1p(NPERNOC),
+    ratio_menor       = MIEMV_15MENOS / MIEMV,
+    SPEND_PPERSON     = GASTOFI_TOTAL / MIEMV
   )
 
 aloj_no_mercado <- c(
