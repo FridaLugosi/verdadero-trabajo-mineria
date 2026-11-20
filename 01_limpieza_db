@@ -178,6 +178,31 @@ datos_limpios <-  datos_limpios %>% mutate(
   VIAJE_TRABAJO = MOTIV %in% work_motivs 
 )
 
+library(dplyr)
+
+grupos_act <- list(
+  n_act_exp = c(
+    "ACTI_JUEGOS", "ACTI_NAVEGA", "ACTI_RELAX", "ACTI_TEMATICOS",
+    "ACTI_GOLF", "ACTI_AVENTURA", "ACTI_CABALLO", "ACTI_DEPOR"
+  ),
+  n_act_medium = c(
+    "ACTI_VISITASCULTU", "ACTI_ESPECDEPOR", "ACTI_COMPRAS", "ACTI_CIUDADES",
+    "ACTI_OTROSNAUTICOS", "ACTI_GASTRO", "ACTI_OTRASCULTU",
+    "ACTI_ESPECULTU", "ACTI_CONGRESOS", "ACTI_DIVER"
+  ),
+  n_act_cheap = c(
+    "ACTI_AREASNATU", "ACTI_RURALES", "ACTI_PLAYA", "ACTI_SENDER",
+    "ACTI_RELIGION", "ACTI_OTROSDEPORTES", "ACTI_FAMILIA", "ACTI_CAZA"
+  )
+)
+
+datos_limpios <- datos_limpios %>%
+  mutate(
+    n_act_exp    = rowSums(across(all_of(grupos_act$n_act_exp),    ~ .x == "Sí")),
+    n_act_medium = rowSums(across(all_of(grupos_act$n_act_medium), ~ .x == "Sí")),
+    n_act_cheap  = rowSums(across(all_of(grupos_act$n_act_cheap),  ~ .x == "Sí")),
+    n_act_total  = n_act_exp + n_act_medium + n_act_cheap
+  )
 
 #Transformación a factor
 vars_no_factor <- c(
