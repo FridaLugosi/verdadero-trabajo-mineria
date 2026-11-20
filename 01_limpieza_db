@@ -167,7 +167,7 @@ datos_limpios <- datos_limpios %>%
       )
   )
 )%>%
-select(-c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ)
+select(-c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ))
 
 work_motivs <- c(
   "Desplazamiento al centro de trabajo",
