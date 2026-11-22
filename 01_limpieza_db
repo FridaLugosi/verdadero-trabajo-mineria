@@ -1,7 +1,3 @@
-# scripts/01_base_de_datos.R
-
-source("scripts/00_setup.R")
-
 # 1. Carga y unificación de datos
 train <- read_csv("~/Downloads/train.csv") %>% mutate(df_type = "train")
 test  <- read_csv("~/Downloads/test.csv") %>% mutate(df_type = "test")
@@ -70,7 +66,7 @@ datos_limpios <- datos_limpios %>%
     f_coche     = TRANSPRIN %in% "Automóvil u otros vehículos particulares propios o cedidos",
     f_nomercado = ALOJAPRIN %in% alojamientos_no_mercado,
     f_salud = MOTIV == "Tratamiento de salud"
-
+    
   ) %>%
   mutate(
     across(
@@ -163,11 +159,11 @@ datos_limpios <- datos_limpios %>%
       list(
         ANT_DIAS = ~ coalesce(unname(ant_map[as.character(.x)]), 0),
         ANT_LABEL   = ~ factor(if_else(as.character(.x) %in% names(ant_map),
-                                "Reservado", as.character(.x)))
+                                       "Reservado", as.character(.x)))
       )
-  )
-)%>%
-select(-c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ))
+    )
+  )%>%
+  select(-c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ))
 
 work_motivs <- c(
   "Desplazamiento al centro de trabajo",
@@ -208,7 +204,8 @@ datos_limpios <- datos_limpios %>%
 vars_no_factor <- c(
   "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC", 
   "MIEMV", "MIEMV_15MAS", "MIEMV_15MENOS", "MH", "ID", "df_type", "ANYO",
-  "LOG_NPERNOC", "ratio_menor", "ANT_DIAS"
+  "LOG_NPERNOC", "ratio_menor","SPEND_PNIGHT","SPEND_PPERSON","ANT_ALOJA_ANT_DIAS","ANT_PAQ_ANT_DIAS",
+  "ANT_TRANSP_ANT_DIAS", "n_act_cheap","n_act_exp","n_act_medium","n_act_total"
 )
 vars_a_factor <- setdiff(names(datos_limpios), vars_no_factor)
 datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
@@ -217,7 +214,7 @@ datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
 colSums(is.na(datos_limpios))
 
 # Removal variables 100%
-datos_limpios <- datos_limpios %>% select(-c(ANYO, MES, DESTESP, MIEMV_15MENOS, MIEMV_15MAS, GASTO_PAQ, FIDELIDAD_DEST, GRADO_SATISF))
+datos_limpios <- datos_limpios %>% select(-c(ANYO, MES, DESTESP, MIEMV_15MENOS, MIEMV_15MAS, GASTO_PAQ, FIDELIDAD_DEST, GRADO_SATISF, PAISNAC, PAISNACIO))
 
 # 3. Exportación
 write_csv(datos_limpios, "~/Downloads/datos_limpios.csv")
