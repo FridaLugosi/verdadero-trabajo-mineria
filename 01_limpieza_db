@@ -200,12 +200,20 @@ datos_limpios <- datos_limpios %>%
     n_act_total  = n_act_exp + n_act_medium + n_act_cheap
   )
 
+#extra variables
+datos_limpios <- datos_limpios %>% 
+  mutate(
+    PERNOCT = NPERNOC * MIEMV,
+    LOG_PERNOCT = log(pmax(PERNOCT, 1)),
+    N_MENORES = round(ratio_menor * MIEMV)
+  )
+
 #Transformación a factor
 vars_no_factor <- c(
   "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC", 
   "MIEMV", "MIEMV_15MAS", "MIEMV_15MENOS", "MH", "ID", "df_type", "ANYO",
   "LOG_NPERNOC", "ratio_menor","SPEND_PNIGHT","SPEND_PPERSON","ANT_ALOJA_ANT_DIAS","ANT_PAQ_ANT_DIAS",
-  "ANT_TRANSP_ANT_DIAS", "n_act_cheap","n_act_exp","n_act_medium","n_act_total"
+  "ANT_TRANSP_ANT_DIAS", "n_act_cheap","n_act_exp","n_act_medium","n_act_total", "N_MENORES", "LOG_PERNOCT", "PERNOCT"
 )
 vars_a_factor <- setdiff(names(datos_limpios), vars_no_factor)
 datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
