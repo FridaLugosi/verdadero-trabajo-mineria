@@ -1,0 +1,130 @@
+library(caret)
+library(dplyr)
+library(readr)
+library(doParallel)
+library(RANN)  # If needed, install once with install.packages("RANN")
+
+target <- "LOG_GAST_OF_TOTAL"
+
+# 1. Datasets setup
+datos_base <- datos_limpios %>% select(-GASTOFI_TOTAL)
+
+training <- datos_base %>% filter(df_type == "train")
+testing  <- datos_base %>% filter(df_type == "test")
+
+# Partition training set: 70% internal train, 30% internal validation
+set.seed(123)
+in_train <- createDataPartition(training[[target]], p = 0.70, list = FALSE)
+
+train_internal <- training[in_train, ]
+val_internal   <- training[-in_train, ]
+
+# 2. Training configuration
+ctrl <- trainControl(method = "repeatedcv", number = 5, repeats = 3, allowParallel = TRUE)
+models_list          <- list()
+val_predictions_list <- list()
+results_df           <- data.frame()
+
+# Search once per resample and reuse those neighbours for every smaller k.
+fast_knn <- caret::getModelInfo("knn", regex = FALSE)[[1]]
+fast_knn$type <- "Regression"
+fast_knn$library <- "RANN"
+
+fast_knn$loop <- function(grid) {
+  largest <- max(grid$k)
+  list(
+    loop      = data.frame(k = largest),
+    submodels = list(grid[grid$k < largest, "k", drop = FALSE])
+  )
+}
+
+fast_knn$predict <- function(modelFit, newdata, submodels = NULL) {
+  ks <- c(modelFit$k, submodels$k)
+  
+  # eps = 0 requests exact neighbours. Cutoff ties use exactly k trips.
+  neighbors <- RANN::nn2(
+    data  = as.matrix(modelFit$learn$X),
+    query = as.matrix(newdata),
+    k     = max(ks),
+    eps   = 0
+  )$nn.idx
+  
+  total <- numeric(nrow(neighbors))
+  predictions <- vector("list", max(ks))
+  
+  for (k in seq_along(predictions)) {
+    total <- total + modelFit$learn$y[neighbors[, k]]
+    predictions[[k]] <- total / k
+  }
+  
+  if (is.null(submodels)) predictions[[modelFit$k]] else predictions[ks]
+}
+
+# Parallel processing setup
+cl <- makePSOCKcluster(parallel::detectCores() - 1)
+registerDoParallel(cl)
+
+# 3. Iteration over variable sets
+for (set_name in names(sets)) {
+  
+  vars_set <- sets[[set_name]]
+  
+  train_sub <- train_internal %>% select(all_of(c(target, vars_set)))
+  val_sub   <- val_internal   %>% select(all_of(vars_set))
+  
+  set.seed(123)
+  model <- train(
+    as.formula(paste(target, "~ .")),
+    data       = train_sub,
+    method     = fast_knn,
+    preProcess = c("zv", "center", "scale"),
+    trControl  = ctrl,
+    metric     = "RMSE",
+    tuneGrid   = expand.grid(k = 1:25)
+  )
+  
+  models_list[[set_name]] <- model
+  
+  # Predict on the 30% validation set.
+  val_preds <- predict(model, newdata = val_sub)
+  val_predictions_list[[set_name]] <- val_preds
+  
+  best_tune_idx <- which.min(model$results$RMSE)
+  best_cv_rmse  <- model$results$RMSE[best_tune_idx]
+  best_cv_mae   <- model$results$MAE[best_tune_idx]
+  
+  actual_val  <- val_internal[[target]]
+  val_metrics <- postResample(pred = val_preds, obs = actual_val)
+  
+  results_df <- rbind(results_df, data.frame(
+    Set           = set_name,
+    Num_Variables = length(vars_set),
+    Best_k        = model$bestTune$k,
+    CV_RMSE       = round(best_cv_rmse, 4),
+    CV_MAE        = round(best_cv_mae, 4),
+    Val_RMSE      = round(val_metrics["RMSE"], 4),
+    Val_MAE       = round(val_metrics["MAE"], 4)
+  ))
+}
+
+stopCluster(cl)
+registerDoSEQ()
+
+# 4. Comparative table sorted by 30% validation RMSE on the log scale
+results_df <- results_df[order(results_df$Val_RMSE), ]
+print("--- COMPARATIVA DE MODELOS POR CONJUNTO DE VARIABLES (CV & VALIDACIÓN) ---")
+print(results_df)
+
+# 5. Predict the test set once, using the winning model.
+best_set_name <- results_df$Set[1]
+best_vars     <- sets[[best_set_name]]
+test_sub      <- testing %>% select(all_of(best_vars))
+
+testing$pred_LOG_GAST_OF_TOTAL <- predict(models_list[[best_set_name]], newdata = test_sub)
+testing$pred_GASTOFI_TOTAL     <- expm1(testing$pred_LOG_GAST_OF_TOTAL)
+
+output_df <- testing %>% select(ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
+
+# 6. Exportation
+write_csv(output_df, "~/Downloads/testing01.csv")
+message("File successfully exported to: ~/Downloads/testing01.csv")
