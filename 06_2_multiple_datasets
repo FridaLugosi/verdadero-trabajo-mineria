@@ -1,0 +1,344 @@
+library(randomForest)
+
+# ---- Settings ----------------------------------------------------------------
+SEED               <- 2026L
+RUN_IMPORTANCE     <- TRUE
+RUN_IMPORTANCE_ALL <- TRUE    # TRUE: importancia tambien sobre el universo amplio (all_vars)
+MIN_IMP            <- 0.1     # % de incremento medio del MSE en euros
+TOP_K              <- 25L     # numero de variables/bloques que entran en los sets topK
+NTREE              <- 300L
+K_FOLDS            <- 5L
+N_PERM             <- 3L      # permutaciones por variable/bloque dentro de cada pliegue
+USAR_LOG           <- TRUE    # TRUE: ajustar log1p(gasto); FALSE: ajustar euros
+MAX_NIVELES        <- 53L     # limite de randomForest por factor
+if (!exists("OUT_DIR")) OUT_DIR <- "resultados"
+set.seed(SEED)
+
+# ==============================================================================
+# Helper: seleccion segura de variables (AVISA de lo que falta, ya no es silencioso)
+# ==============================================================================
+validar_vars <- function(vars_deseadas, vars_disponibles, silent = FALSE) {
+  vars_deseadas <- unique(vars_deseadas)
+  existentes <- intersect(vars_deseadas, vars_disponibles)
+  faltantes  <- setdiff(vars_deseadas, vars_disponibles)
+  if (length(faltantes) > 0 && !silent) {
+    warning("Variables ignoradas porque no existen en los datos: ",
+            paste(faltantes, collapse = ", "), call. = FALSE)
+  }
+  existentes
+}
+
+# ==============================================================================
+# 0. LOAD + PREPARE
+# ==============================================================================
+if (!exists("datos_limpios")) {
+  datos_limpios <- readr::read_csv(
+    "~/Downloads/datos_limpios.csv", na = c("", "NA"), show_col_types = FALSE,
+    col_types = readr::cols(ID = readr::col_character(), CCAA_RESIDENCIA = readr::col_character()))
+}
+raw <- as.data.frame(datos_limpios)
+
+# Columnas imprescindibles: si faltan, parar (antes solo avisaba y se perdian en silencio)
+requeridas <- c("ID", "df_type", "GASTOFI_TOTAL", "CCAADEST", "PAISDEST",
+                "NPERNOC", "MIEMV", "ratio_menor")
+faltan <- setdiff(requeridas, names(raw))
+if (length(faltan)) stop("Faltan columnas imprescindibles: ", paste(faltan, collapse = ", "))
+
+# ---- Variables derivadas (antes de convertir a factor) -----------------------
+# Los arboles no construyen productos por si solos: persona-noche es la escala natural del gasto.
+raw$PERNOCT     <- raw$NPERNOC * raw$MIEMV
+raw$LOG_PERNOCT <- log(pmax(raw$PERNOCT, 1))
+raw$N_MENORES   <- round(raw$ratio_menor * raw$MIEMV)   # asume ratio_menor = menores / MIEMV
+
+raw$CCAA_RESIDENCIA <- factor(raw$CCAA_RESIDENCIA)
+categoricas <- setdiff(names(raw)[vapply(raw, is.character, logical(1))], c("ID", "df_type"))
+raw[categoricas] <- lapply(raw[categoricas], factor)
+logicas <- names(raw)[vapply(raw, is.logical, logical(1))]     # p.ej. VIAJE_TRABAJO
+raw[logicas] <- lapply(raw[logicas], function(x) factor(ifelse(x, "Si", "No")))
+
+train <- raw[raw$df_type == "train", , drop = FALSE]
+test  <- raw[raw$df_type == "test",  , drop = FALSE]
+stopifnot(nrow(train) > 0L, nrow(test) > 0L, !anyNA(train$GASTOFI_TOTAL),
+          all(is.na(test$GASTOFI_TOTAL)))
+
+# LOG_NPERNOC es solo log(NPERNOC): redundante para arboles, se deja fuera de los predictores
+# (no cambia el RF) pero tampoco molesta si lo quieres meter en otros modelos.
+not_predictors <- c("ID", "df_type", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL",
+                    "SPEND_PPERSON", "SPEND_PNIGHT", "GRADO_SATISF", "FIDELIDAD_DEST",
+                    "LOG_NPERNOC")
+X_all  <- train[, setdiff(names(train), not_predictors), drop = FALSE]
+X_test <- test[, names(X_all), drop = FALSE]
+gasto_train <- train$GASTOFI_TOTAL
+y <- if (USAR_LOG) log1p(gasto_train) else gasto_train
+
+niveles <- vapply(X_all, function(x) if (is.factor(x)) nlevels(x) else 0L, integer(1))
+if (any(niveles > MAX_NIVELES))
+  stop("randomForest no admite >", MAX_NIVELES, " niveles: ",
+       paste(names(niveles)[niveles > MAX_NIVELES], collapse = ", "))
+
+# ==============================================================================
+# 1. VARIABLE GROUPS  (nombres REALES del CSV)
+# ------------------------------------------------------------------------------
+# Correcciones respecto a la version anterior (estas variables NO existian y se
+# descartaban en silencio):
+#   DESTINO            -> CCAADEST, PAISDEST (+ PROVDEST como opcional)
+#   ANT_TRANSP/ALOJA/PAQ -> ANT_*_ANT_DIAS (numericas) [las *_LABEL repiten RESERV_*]
+#   estado_actividades -> n_act_total (n_act_exp/medium/cheap ya existian)
+#   PAGA_EMPRESA, PAISNAC -> no existen; PAGO_* y NACION ya cubren esa informacion
+# ==============================================================================
+cols_disp <- names(X_all)
+
+destino_vars <- validar_vars(c("CCAADEST", "PAISDEST"), cols_disp)
+destino_fino <- validar_vars("PROVDEST", cols_disp)             # 53 niveles: solo en sets concretos
+eng_vars     <- validar_vars(c("PERNOCT", "LOG_PERNOCT", "N_MENORES"), cols_disp)
+ant_vars     <- validar_vars(c("ANT_TRANSP_ANT_DIAS", "ANT_ALOJA_ANT_DIAS", "ANT_PAQ_ANT_DIAS"), cols_disp)
+
+core <- validar_vars(c("PERNOCT", "ALOJAPRIN", "TRANSPRIN", "TIPOVIAJ", 
+                       "PAQUETE", "INGR_HOG", destino_vars), cols_disp)
+
+reservas <- validar_vars(c(ant_vars, "RESERV_TRANSP", "RESERV_ALOJA", "RESERV_PAQ",
+                           "PAQ_TRANSP", "PAQ_ALOJA", "PAQ_COMBEB", "PAQ_ACT"), cols_disp)
+
+viaja_vars <- grep("^VIAJA_", cols_disp, value = TRUE)
+acti_vars  <- grep("^ACTI_",  cols_disp, value = TRUE)
+
+act_grupos <- validar_vars(c("n_act_total", "n_act_exp", "n_act_medium", "n_act_cheap"), cols_disp)
+gasto_vars <- validar_vars(c("GASTO_ALOJA", "GASTO_TRANS", "GASTO_BAREST", "GASTO_ACT",
+                             "GASTO_BIENDUR", "GASTO_RESTO"), cols_disp)
+pago_vars  <- validar_vars(c("PAGO_ALOJA", "PAGO_TRANS", "PAGO_MANUT"), cols_disp)
+
+trans_vars <- validar_vars(c("NESTR_PPAL", "LOW_COST", "AVE", "PPAL_TRANSP_PAQ", "PPAL_ALOJA_PAQ"), cols_disp)
+demo_vars  <- validar_vars(c("TIPHOGAR", "VIVSEC", "TAMAMU", "URBA", "SEXO", "ECIVIL", "CONV",
+                             "NIVELEST", "RELAECON", "SITPROF", "NACION", "MH"), cols_disp)
+deriv_vars <- validar_vars(c("ALOJ_MERCADO", "VIAJE_TRABAJO"), cols_disp)   # derivadas de ALOJAPRIN/MOTIV
+etapas_vars <- validar_vars("BLOQUE_ETAPAS", cols_disp)
+
+plan_reservado <- c(core, reservas)
+
+base_pre <- unique(c(plan_reservado, viaja_vars, eng_vars, trans_vars, demo_vars))
+all_vars <- unique(c(base_pre, destino_fino, deriv_vars, etapas_vars, pago_vars,
+                     gasto_vars, act_grupos, acti_vars))
+
+stopifnot(length(acti_vars) > 0L, length(viaja_vars) > 0L, length(destino_vars) > 0L,
+          length(ant_vars) > 0L, !anyDuplicated(all_vars), !anyNA(X_all), !anyNA(X_test))
+
+# Informe de cobertura: que columnas del CSV no entran en NINGUN set
+sin_usar <- setdiff(cols_disp, all_vars)
+cat("Columnas candidatas no usadas en ningun set:", paste(sin_usar, collapse = ", "), "\n")
+
+# ==============================================================================
+# Cross-Validation por perfiles
+# ==============================================================================
+columnas_perfil <- validar_vars(c("CCAADEST", "PROVDEST", "PAISDEST", "MOTIV", "TIPOVIAJ", "NPERNOC",
+                                  "TRANSPRIN", "ALOJAPRIN", "MIEMV", "ratio_menor", "CCAA_RESIDENCIA",
+                                  "EDAD", "INGR_HOG"), names(train))
+
+perfil_cv <- as.integer(vctrs::vec_group_id(train[columnas_perfil]))
+crear_pliegues <- function(perfil, k, seed) {
+  grupos <- unique(perfil)
+  stopifnot(length(grupos) >= k, k >= 2L)
+  set.seed(seed)
+  orden <- grupos[sample.int(length(grupos))]
+  rep_len(seq_len(k), length(orden))[match(perfil, orden)]
+}
+folds_cv <- crear_pliegues(perfil_cv, K_FOLDS, SEED)
+cat("Train:", nrow(train), "| Test:", nrow(test), "| Perfiles en train:", length(unique(perfil_cv)), "\n")
+
+alinear_factores <- function(Xtr, Xnew) {
+  for (v in names(Xtr)[vapply(Xtr, is.factor, logical(1))]) {
+    a <- droplevels(Xtr[[v]])
+    b <- as.character(Xnew[[v]])
+    b[!b %in% levels(a)] <- names(which.max(table(a)))
+    Xtr[[v]] <- a
+    Xnew[[v]] <- factor(b, levels = levels(a))
+  }
+  list(train = Xtr, nuevo = Xnew)
+}
+
+# ==============================================================================
+# 2. HELD-OUT PERMUTATION IMPORTANCE (con bloques de variables correlacionadas)
+# ------------------------------------------------------------------------------
+# Permutar NPERNOC solo, con LOG_PERNOCT/PERNOCT intactos, subestima su importancia
+# (el arbol usa el "doble"). Por eso se permutan juntas las variables de un bloque.
+# ==============================================================================
+bloques_perm <- function(vars) {
+  b <- list(
+    BLQ_ESCALA       = c("NPERNOC", "MIEMV", "ratio_menor", eng_vars),
+    BLQ_DESTINO      = c(destino_vars, destino_fino),
+    BLQ_ANTELACION   = ant_vars,
+    BLQ_ACOMPANANTES = viaja_vars,
+    BLQ_ACTIVIDADES  = c(acti_vars, act_grupos)
+  )
+  b <- lapply(b, intersect, vars)
+  b <- b[lengths(b) > 0L]
+  resto <- setdiff(vars, unlist(b, use.names = FALSE))
+  c(b, setNames(as.list(resto), resto))
+}
+
+expandir_bloques <- function(nombres, bloques) {
+  unique(unlist(bloques[nombres], use.names = FALSE))
+}
+
+ajustar_rf <- function(X, y_ajuste, ntree = NTREE) {
+  modelo <- randomForest(x = X, y = y_ajuste, ntree = ntree,
+                         mtry = max(1L, floor(ncol(X) / 3)), nodesize = 5L)
+  smearing <- 1
+  if (USAR_LOG) {
+    oob <- is.finite(modelo$predicted)
+    if (!any(oob)) stop("Sin predicciones fuera de bolsa para estimar la retransformacion.")
+    smearing <- mean(exp(y_ajuste[oob] - modelo$predicted[oob]))
+  }
+  list(modelo = modelo, smearing = smearing)
+}
+
+predecir_euros <- function(ajuste, nuevos) {
+  p <- as.numeric(predict(ajuste$modelo, nuevos))
+  if (USAR_LOG) p <- exp(p) * ajuste$smearing - 1
+  pmax(p, 0)
+}
+
+perm_importance_cv <- function(X, y_modelo, euros, folds, bloques = NULL, ntree = NTREE,
+                               nrep = N_PERM, seed = SEED) {
+  set.seed(seed)
+  if (is.null(bloques)) bloques <- setNames(as.list(names(X)), names(X))
+  k <- max(folds)
+  res <- matrix(NA_real_, nrow = k, ncol = length(bloques), dimnames = list(NULL, names(bloques)))
+  for (f in seq_len(k)) {
+    te <- folds == f
+    x <- alinear_factores(X[!te, , drop = FALSE], X[te, , drop = FALSE])
+    ajuste <- ajustar_rf(x$train, y_modelo[!te], ntree)
+    Xte <- x$nuevo
+    base <- mean((euros[te] - predecir_euros(ajuste, Xte))^2)
+    if (!is.finite(base) || base <= 0) stop("MSE base no positivo en el pliegue ", f)
+    for (b in names(bloques)) {
+      cols <- bloques[[b]]
+      d <- numeric(nrep)
+      Xp <- Xte
+      for (r in seq_len(nrep)) {
+        idx <- sample.int(nrow(Xte))                       # misma permutacion para todo el bloque
+        Xp[cols] <- Xte[idx, cols, drop = FALSE]
+        d[r] <- mean((euros[te] - predecir_euros(ajuste, Xp))^2) - base
+      }
+      res[f, b] <- 100 * mean(d) / base
+    }
+    cat("  Importance fold", f, "of", k, "done\n")
+  }
+  out <- data.frame(var = colnames(res), mean = colMeans(res), sd = apply(res, 2, sd),
+                    n_neg = colSums(res < 0), row.names = NULL)
+  out[order(-out$mean, out$var), , drop = FALSE]
+}
+
+imp_pre <- NULL
+imp_all <- NULL
+if (RUN_IMPORTANCE) {
+  dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+  cat("Computing held-out permutation importance (pre-trip)...\n")
+  imp_pre <- perm_importance_cv(X_all[, base_pre, drop = FALSE], y, gasto_train, folds_cv,
+                                bloques_perm(base_pre))
+  print(head(imp_pre, 30), digits = 3)
+  write.csv(imp_pre, file.path(OUT_DIR, "importance_pretrip.csv"), row.names = FALSE)
+  
+  if (RUN_IMPORTANCE_ALL) {
+    cat("Computing held-out permutation importance (universo amplio)...\n")
+    imp_all <- perm_importance_cv(X_all[, all_vars, drop = FALSE], y, gasto_train, folds_cv,
+                                  bloques_perm(all_vars))
+    print(head(imp_all, 30), digits = 3)
+    write.csv(imp_all, file.path(OUT_DIR, "importance_amplio.csv"), row.names = FALSE)
+  }
+}
+
+# ==============================================================================
+# 3. CANDIDATE VARIABLE SETS
+# ==============================================================================
+# --- Familia A: antelacion de informacion (pre-viaje, de menos a mas) ----------
+sets_pre <- list(
+  S1_plan_base          = core,                                   # ahora SI incluye destino
+  S2_plan_reservas      = plan_reservado,                         # + reservas y antelacion
+  S3_plan_acompanantes  = c(plan_reservado, viaja_vars),
+  S3b_plan_provincia    = c(plan_reservado, viaja_vars, destino_fino),
+  S8_plan_ingenieria    = c(plan_reservado, viaja_vars, eng_vars),
+  S9_pretrip_completo   = base_pre                                # todo lo conocible antes del viaje
+)
+
+# --- Familia B: "competicion" (usa informacion posterior al viaje) -------------
+sets_comp <- list(
+  S4_competicion_resumen = c(plan_reservado, eng_vars, act_grupos, gasto_vars),
+  S5_competicion_detalle = c(plan_reservado, eng_vars, acti_vars, gasto_vars),
+  S0_competicion_amplio  = all_vars
+)
+
+# --- Familia C: mezclas (pre-viaje + UN bloque post-viaje) ---------------------
+base_plan <- c(plan_reservado, viaja_vars, eng_vars)
+sets_mix <- list(
+  S10_plan_gasto_cats    = c(base_plan, gasto_vars),
+  S11_plan_actividades   = c(base_plan, act_grupos, acti_vars),
+  S12_plan_act_resumen   = c(base_plan, act_grupos),
+  S13_pretrip_gasto      = c(base_pre, gasto_vars),
+  S14_pretrip_act_gasto  = c(base_pre, act_grupos, gasto_vars)
+)
+
+# --- Familia D: ablaciones del set amplio (quitar UN bloque cada vez) ----------
+bloques_ablacion <- list(
+  sin_acti    = acti_vars,
+  sin_gasto   = gasto_vars,
+  sin_viaja   = viaja_vars,
+  sin_demo    = c(demo_vars, "CCAA_RESIDENCIA", "EDAD", "INGR_HOG"),
+  sin_pago    = c(pago_vars, etapas_vars),
+  sin_destino = c(destino_vars, destino_fino)
+)
+sets_abl <- setNames(
+  lapply(bloques_ablacion, function(b) setdiff(all_vars, b)),
+  paste0("S0_", names(bloques_ablacion))
+)
+
+sets_fijos <- c(sets_pre, sets_comp, sets_mix, sets_abl)
+sets_fijos <- lapply(sets_fijos, function(v) unique(validar_vars(v, cols_disp, silent = TRUE)))
+
+# --- Familia E: sets guiados por importancia (se recalculan dentro de cada pliegue) ---
+agregar_seleccion <- function(sets, tabla, bloques, nombres) {
+  if (is.null(tabla)) return(sets)
+  sets[[nombres[["topk"]]]] <- expandir_bloques(head(tabla$var, TOP_K), bloques)
+  elegidas <- tabla$var[tabla$mean >= MIN_IMP & tabla$n_neg <= 1L]
+  if (length(elegidas)) {
+    sets[[nombres[["auto"]]]] <- expandir_bloques(elegidas, bloques)
+  } else {
+    message("Ninguna variable cumple el umbral para ", nombres[["auto"]], " en este ajuste.")
+  }
+  sets
+}
+nom_pre <- c(topk = "S6_pretrip_topK",  auto = "S7_pretrip_auto")
+nom_all <- c(topk = "S15_amplio_topK",  auto = "S16_amplio_auto")
+
+# Conjuntos definitivos para reajustar con todo train y predecir test.
+sets <- agregar_seleccion(sets_fijos, imp_pre, bloques_perm(base_pre), nom_pre)
+sets <- agregar_seleccion(sets,       imp_all, bloques_perm(all_vars),  nom_all)
+
+# Comprobaciones finales
+for (n in names(sets)) {
+  stopifnot(!anyDuplicated(sets[[n]]), all(sets[[n]] %in% cols_disp), length(sets[[n]]) > 0L)
+}
+cat("\nVariables per set:\n")
+print(vapply(sets, length, integer(1)))
+
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+write.csv(do.call(rbind, lapply(names(sets), function(n) data.frame(set = n, var = sets[[n]]))),
+          file.path(OUT_DIR, "sets_variables.csv"), row.names = FALSE)
+
+sets_para_fold <- function(f) {
+  stopifnot(length(f) == 1L, f %in% folds_cv)
+  if (!RUN_IMPORTANCE) return(sets_fijos)
+  usar <- folds_cv != f
+  internos <- crear_pliegues(perfil_cv[usar], K_FOLDS, SEED + f)
+  s <- sets_fijos
+  b_pre <- bloques_perm(base_pre)
+  tabla <- perm_importance_cv(X_all[usar, base_pre, drop = FALSE], y[usar], gasto_train[usar],
+                              internos, b_pre, seed = SEED + f)
+  s <- agregar_seleccion(s, tabla, b_pre, nom_pre)
+  if (RUN_IMPORTANCE_ALL) {
+    b_all <- bloques_perm(all_vars)
+    tabla <- perm_importance_cv(X_all[usar, all_vars, drop = FALSE], y[usar], gasto_train[usar],
+                                internos, b_all, seed = SEED + f)
+    s <- agregar_seleccion(s, tabla, b_all, nom_all)
+  }
+  s
+}
