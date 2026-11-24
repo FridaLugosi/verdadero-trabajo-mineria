@@ -1,0 +1,130 @@
+library(caret)
+library(dplyr)
+library(readr)
+library(doParallel)
+library(recipes)
+
+# Desde RStudio, ejecutar tras cargar datos_limpios. Por ejemplo:
+# datos_limpios <- read_csv("datos_limpios(4).csv", show_col_types = FALSE)
+target <- "LOG_GAST_OF_TOTAL"
+selection_metric <- "RMSE_log"   # Cambiar a "RMSE_euros" para seleccionar en euros.
+output_path <- path.expand("~/Downloads/testing01.csv")
+
+# 1. Dos conjuntos seleccionados y la referencia original.
+compacto <- c("LOG_NPERNOC", "ALOJAPRIN", "ALOJ_MERCADO", "TRANSPRIN", "PAISDEST")
+sets <- list(
+  KNN_previaje_8 = c(compacto, "CCAADEST", "PAQ_COMBEB", "VIAJE_TRABAJO"),
+  KNN_compacto_5 = compacto,
+  core5_original = c("NPERNOC", "ALOJAPRIN", "TRANSPRIN", "PAISDEST", "TIPOVIAJ")
+)
+
+predictors <- unique(unlist(sets, use.names = FALSE))
+categorical <- setdiff(predictors, c("NPERNOC", "LOG_NPERNOC"))
+datos_base <- datos_limpios %>%
+  select(all_of(c("ID", "df_type", target, predictors))) %>%
+  mutate(across(all_of(categorical), as.factor))
+
+training <- filter(datos_base, df_type == "train")
+testing  <- filter(datos_base, df_type == "test")
+stopifnot(nrow(training) > 0L, nrow(testing) > 0L, !anyDuplicated(datos_base$ID),
+          all(is.finite(training[[target]])),
+          selection_metric %in% c("RMSE_log", "RMSE_euros"))
+
+set.seed(123)
+in_train <- as.integer(createDataPartition(training[[target]], p = 0.70, list = FALSE))
+train_internal <- training[in_train, , drop = FALSE]
+val_internal   <- training[-in_train, , drop = FALSE]
+
+# 2. Mismos 15 remuestreos para los tres conjuntos.
+caret_scores <- function(data, lev = NULL, model = NULL) {
+  error_log <- data$pred - data$obs
+  error_euros <- expm1(data$pred) - expm1(data$obs)
+  c(RMSE_log = sqrt(mean(error_log^2)), MAE_log = mean(abs(error_log)),
+    RMSE_euros = sqrt(mean(error_euros^2)), MAE_euros = mean(abs(error_euros)))
+}
+
+
+set.seed(123)
+cv_folds <- createMultiFolds(train_internal[[target]], k = 5, times = 3)
+ctrl <- trainControl(method = "repeatedcv", number = 5, repeats = 3,
+                     index = cv_folds, summaryFunction = caret_scores, allowParallel = TRUE)
+
+fit_knn <- function(data, vars, ks, control) {
+  subset <- droplevels(as.data.frame(select(data, all_of(c(target, vars)))))
+  rec <- recipe(reformulate(vars, response = target), data = subset) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_dummy(all_nominal_predictors()) %>%
+    step_zv(all_predictors()) %>%
+    step_normalize(all_numeric_predictors())
+  
+  train(rec, data = subset, method = "knn", trControl = control,
+        metric = selection_metric, maximize = FALSE, tuneGrid = data.frame(k = ks))
+}
+
+# 3. Ajustar k y evaluar los tres conjuntos en el mismo 30% de validación.
+compare_sets <- function() {
+  cores <- parallel::detectCores()
+  workers <- if (is.na(cores)) 1L else max(1L, min(4L, cores - 1L))
+  if (workers > 1L) {
+    cl <- parallel::makePSOCKcluster(workers)
+    on.exit({
+      foreach::registerDoSEQ()
+      parallel::stopCluster(cl)
+    }, add = TRUE)
+    doParallel::registerDoParallel(cl)
+  } else {
+    foreach::registerDoSEQ()
+  }
+  
+  rows <- vector("list", length(sets))
+  names(rows) <- names(sets)
+  models_list <- val_predictions_list <- test_predictions_list <- rows
+  for (name in names(sets)) {
+    vars <- sets[[name]]
+    set.seed(123)
+    model <- fit_knn(train_internal, vars, 1:25, ctrl)
+    k <- model$bestTune$k
+    cv <- model$results[model$results$k == k, , drop = FALSE]
+    pred <- predict(model, newdata = select(val_internal, all_of(vars)))
+    models_list[[name]] <- model
+    val_predictions_list[[name]] <- pred
+    test_predictions_list[[name]] <- predict(model, newdata = select(testing, all_of(vars)))
+    val <- caret_scores(data.frame(pred = pred, obs = val_internal[[target]]))
+    rows[[name]] <- data.frame(
+      Set = name, Num_Variables = length(vars), Best_k = k,
+      CV_RMSE_log = cv$RMSE_log, CV_MAE_log = cv$MAE_log,
+      CV_RMSE_euros = cv$RMSE_euros, CV_MAE_euros = cv$MAE_euros,
+      Val_RMSE_log = unname(val["RMSE_log"]), Val_MAE_log = unname(val["MAE_log"]),
+      Val_RMSE_euros = unname(val["RMSE_euros"]), Val_MAE_euros = unname(val["MAE_euros"])
+    )
+  }
+  list(results_df = bind_rows(rows), models_list = models_list,
+       val_predictions_list = val_predictions_list, test_predictions_list = test_predictions_list)
+}
+
+# 4. Clasificar a precisión completa y redondear sólo la tabla que se imprime.
+comparison <- compare_sets()
+results_df <- comparison$results_df
+models_list <- comparison$models_list
+val_predictions_list <- comparison$val_predictions_list
+test_predictions_list <- comparison$test_predictions_list
+rank_col <- paste0("Val_", selection_metric)
+results_df <- results_df[order(results_df[[rank_col]], results_df$Num_Variables), ]
+print(mutate(results_df, across(starts_with(c("CV_", "Val_")), ~ round(.x, 4))))
+
+# 5. Reajustar el ganador con todas las filas etiquetadas y su k ya elegido.
+winner <- results_df[1, ]
+best_set_name <- winner$Set[[1]]
+best_vars <- sets[[best_set_name]]
+set.seed(123)
+final_model <- fit_knn(training, best_vars, winner$Best_k[[1]],
+                       trainControl(method = "none", summaryFunction = caret_scores))
+testing$pred_LOG_GAST_OF_TOTAL <- predict(final_model, newdata = select(testing, all_of(best_vars)))
+testing$pred_GASTOFI_TOTAL <- expm1(testing$pred_LOG_GAST_OF_TOTAL)
+
+# 6. Exportar una predicción por ID en el orden del test.
+output_df <- select(testing, ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
+stopifnot(nrow(output_df) == nrow(testing), all(is.finite(output_df$GASTOFI_TOTAL)))
+if (!dir.exists(dirname(output_path))) dir.create(dirname(output_path), recursive = TRUE)
+write_csv(output_df, output_path)
+message("Ganador: ", best_set_name, " (k = ", winner$Best_k[[1]], "). CSV: ", output_path)
