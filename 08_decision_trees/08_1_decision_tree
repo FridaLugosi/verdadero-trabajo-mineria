@@ -68,11 +68,13 @@ for (set_name in names(sets)) {
     as.formula(paste(target, "~ .")),
     data       = train_sub,
     method     = "rpart", 
+    preProcess = "zv",
     trControl  = ctrl,
     metric     = "RMSE",
-    tuneLength = 10 
+    tuneGrid = expand.grid(cp = seq(0.0001, 0.01, length.out = 30)),
+    control    = rpart.control(minsplit = 20, minbucket = 7, maxdepth = 15)
   )
-  
+
   models_list[[set_name]] <- model
   
   # Predict on 30% validation set 
@@ -113,14 +115,11 @@ results_df <- results_df[order(results_df$Val_RMSE), ]
 print("--- TREE MODELS COMPARISON BY VARIABLE SET (CV & VALIDATION) ---")
 print(results_df)
 
-# 6. Predict final test set using the best model set based on validation performance
 best_set_name <- results_df$Set[1]
-testing$pred_medv <- test_predictions_list[[best_set_name]]
+testing$pred_LOG_GAST_OF_TOTAL <- test_predictions_list[[best_set_name]]
+testing$pred_GASTOFI_TOTAL     <- exp(testing$pred_LOG_GAST_OF_TOTAL)
 
-# Exporting (assuming you have an ID column in your dataset)
-output_df <- testing %>% select(ID, pred_medv)
+output_df <- testing %>% select(ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
 
 write_csv(output_df, "~/Downloads/testing07.csv")
 message("File successfully exported to: ~/Downloads/testing07.csv")
-
-
