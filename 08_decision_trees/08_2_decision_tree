@@ -1,0 +1,107 @@
+library(doParallel)
+library(recipes)
+library(rpart)
+
+# En RStudio, cargar antes el CSV o usar el objeto datos_limpios ya preparado.
+# datos_limpios <- read_csv("datos_limpios(1).csv", show_col_types = FALSE)
+target <- "GASTOFI_TOTAL"  # Ajuste, selección y predicciones en euros.
+output_path <- path.expand("~/Downloads/testing08.csv")
+seed <- 123L
+
+# 1. Preparar el único conjunto seleccionado para el árbol.
+best_vars <- c(
+  "NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST",
+  "ALOJAPRIN", "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS"
+)
+numeric_vars <- c("NPERNOC", "ANT_ALOJA_ANT_DIAS")
+categorical_vars <- setdiff(best_vars, numeric_vars)
+
+datos_base <- datos_limpios %>%
+  select(all_of(c("ID", "df_type", target, best_vars))) %>%
+  mutate(
+    across(all_of(c(target, numeric_vars)), ~ as.numeric(as.character(.x))),
+    across(all_of(categorical_vars), as.factor)
+  )
+
+training <- filter(datos_base, df_type == "train")
+testing  <- filter(datos_base, df_type == "test")
+stopifnot(
+  nrow(training) > 0L, nrow(testing) > 0L,
+  nrow(training) + nrow(testing) == nrow(datos_base),
+  !anyNA(datos_base$ID), !anyDuplicated(datos_base$ID),
+  all(is.finite(training[[target]])), all(training[[target]] >= 0),
+  all(vapply(datos_base[numeric_vars], function(x) all(is.finite(x)), logical(1)))
+)
+
+# 2. Usar la partición 70/30 y los 15 remuestreos del ejemplo de kNN.
+# log1p se usa sólo para estratificar de la misma forma que en ese script.
+set.seed(seed)
+in_train <- as.integer(createDataPartition(log1p(training[[target]]), p = 0.70, list = FALSE))
+train_internal <- training[in_train, , drop = FALSE]
+val_internal   <- training[-in_train, , drop = FALSE]
+
+set.seed(seed)
+cv_folds <- createMultiFolds(log1p(train_internal[[target]]), k = 5, times = 3)
+ctrl <- trainControl(method = "repeatedcv", number = 5, repeats = 3,
+                     index = cv_folds, allowParallel = TRUE)
+
+# 3. Ajustar el árbol con profundidad máxima 10 y al menos 10 viajes por hoja.
+# cp = 0 incluye el árbol sin poda adicional; el resto de valores permite podarlo.
+fit_tree <- function(data, cp_values, control) {
+  model_data <- droplevels(as.data.frame(select(data, all_of(c(target, best_vars)))))
+  rec <- recipe(reformulate(best_vars, response = target), data = model_data) %>%
+    step_unknown(all_nominal_predictors()) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+    step_zv(all_predictors())
+  
+  caret::train(
+    rec, data = model_data, method = "rpart",
+    metric = "RMSE", maximize = FALSE, trControl = control,
+    tuneGrid = data.frame(cp = cp_values),
+    control = rpart.control(maxdepth = 10L, minsplit = 20L, minbucket = 10L, xval = 0L)
+  )
+}
+
+tune_tree <- function() {
+  cores <- parallel::detectCores()
+  workers <- if (is.na(cores)) 1L else max(1L, min(4L, cores - 1L))
+  if (workers > 1L) {
+    cl <- parallel::makePSOCKcluster(workers)
+    on.exit({
+      foreach::registerDoSEQ()
+      parallel::stopCluster(cl)
+    }, add = TRUE)
+    doParallel::registerDoParallel(cl)
+  } else {
+    foreach::registerDoSEQ()
+  }
+  set.seed(seed)
+  fit_tree(train_internal, c(0, 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01), ctrl)
+}
+
+# 4. Elegir cp por RMSE de validación cruzada y evaluar una vez sobre el 30%.
+cv_model <- tune_tree()
+best_cp <- cv_model$bestTune$cp[[1]]
+cv <- cv_model$results[cv_model$results$cp == best_cp, , drop = FALSE]
+pred_val <- as.numeric(predict(cv_model, newdata = select(val_internal, all_of(best_vars))))
+err_val <- pred_val - val_internal[[target]]
+stopifnot(length(err_val) == nrow(val_internal), all(is.finite(err_val)))
+print(data.frame(
+  Modelo = "CART_previaje_8", cp = best_cp,
+  CV_RMSE_euros = cv$RMSE, CV_MAE_euros = cv$MAE,
+  Val_RMSE_euros = sqrt(mean(err_val^2)), Val_MAE_euros = mean(abs(err_val))
+))
+
+# 5. Reajustar con todos los viajes etiquetados y el cp ya elegido.
+set.seed(seed)
+final_model <- fit_tree(training, best_cp, trainControl(method = "none", allowParallel = FALSE))
+pred_test <- as.numeric(predict(final_model, newdata = select(testing, all_of(best_vars))))
+
+# 6. Exportar una predicción en euros por ID, en el orden original del test.
+stopifnot(length(pred_test) == nrow(testing), all(is.finite(pred_test)), all(pred_test >= 0))
+output_df <- tibble::tibble(ID = testing$ID, GASTOFI_TOTAL = pred_test)
+if (!dir.exists(dirname(output_path))) dir.create(dirname(output_path), recursive = TRUE)
+write_csv(output_df, output_path)
+message("CART_previaje_8. cp = ", best_cp, ". Predicciones: ", nrow(output_df),
+        ". CSV: ", output_path)
