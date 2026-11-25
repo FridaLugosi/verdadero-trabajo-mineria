@@ -1,0 +1,218 @@
+library(caret)
+library(dplyr)
+library(readr)
+library(xgboost)
+
+# RStudio: cargar datos_limpios o guardar el CSV en el directorio de trabajo o en Descargas.
+# Terminal: Rscript 08_boosting_viajes.R "datos_limpios(2).csv" "testing08.csv"
+# En el CSV adjunto ganó el conjunto amplio de 94 predictores. El script reproduce la búsqueda.
+# Probado con xgboost 3.2.1.1. La interfaz de predicción usa la versión 3.
+stopifnot(packageVersion("xgboost") >= "3.0.0")
+args <- commandArgs(trailingOnly = TRUE)
+target <- "GASTOFI_TOTAL"
+output_path <- if (length(args) >= 2L) args[2L] else path.expand("~/Downloads/testing11.csv")
+seed <- 123L
+
+if (length(args) || !exists("datos_limpios")) {
+  paths <- if (length(args)) args[1L] else c("datos_limpios(2).csv", path.expand("~/Downloads/datos_limpios(2).csv"))
+  input <- paths[file.exists(paths)][1L]
+  if (is.na(input)) stop("Carga datos_limpios en RStudio o indica la ruta del CSV.")
+  datos_limpios <- read_csv(input, col_types = cols(ID = col_character()), show_col_types = FALSE)
+}
+
+# 1. Definir los candidatos. Las columnas monetarias derivadas del objetivo quedan fuera.
+cart8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
+           "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS")
+plan <- c(cart8, "CCAADEST", "MOTIV", "TIPOVIAJ", "MIEMV", "PERNOCT", "ratio_menor",
+          "NESTR_PPAL", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "INGR_HOG", "EDAD",
+          "PAQUETE", "RESERV_ALOJA", "RESERV_TRANSP", "VIAJA_SOLO", "CCAA_RESIDENCIA")
+gasto_flags <- paste0("GASTO_", c("ALOJA", "TRANS", "BAREST", "ACT", "BIENDUR", "RESTO"))
+plan_gastos <- c(plan, gasto_flags, "n_act_total")
+
+# Lista explícita de predictores adicionales del CSV. CCAA_RESIDENCIA es un código nominal.
+extra <- c("PROVDEST", "VIAJA_PAREJA", "VIAJA_HIJOS", "VIAJA_OTROSFAMILIARES", "VIAJA_AMIGOS",
+           "VIAJA_COMPTRABAJO", "AVE", "PAQ_ALOJA", "PAQ_COMBEB", "PAQ_ACT", "BLOQUE_ETAPAS",
+           "PAGO_ALOJA", "PAGO_TRANS", "PAGO_MANUT", "PPAL_TRANSP_PAQ", "PPAL_ALOJA_PAQ",
+           "RESERV_PAQ", "SEXO", "TAMAMU", "URBA", "NACION", "ECIVIL", "CONV", "NIVELEST",
+           "RELAECON", "SITPROF", "TIPHOGAR", "MH", "VIVSEC", "ANT_TRANSP_ANT_LABEL",
+           "ANT_ALOJA_ANT_LABEL", "ANT_PAQ_ANT_LABEL", "VIAJE_TRABAJO",
+           "n_act_exp", "n_act_medium", "n_act_cheap", "N_MENORES")
+actividades <- paste0("ACTI_", c("GOLF", "DEPOR", "NAVEGA", "OTROSNAUTICOS", "CAZA", "SENDER",
+                                 "AVENTURA", "CABALLO", "OTROSDEPORTES", "ESPECDEPOR", "VISITASCULTU", "ESPECULTU",
+                                 "OTRASCULTU", "CIUDADES", "RURALES", "TEMATICOS", "RELAX", "JUEGOS", "GASTRO", "DIVER",
+                                 "RELIGION", "CONGRESOS", "AREASNATU", "PLAYA", "FAMILIA", "COMPRAS"))
+pool <- unique(c(plan_gastos, extra, actividades))
+numeric_vars <- c("NPERNOC", "MIEMV", "EDAD", "MH", "ratio_menor", "ANT_TRANSP_ANT_DIAS",
+                  "ANT_ALOJA_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "n_act_exp", "n_act_medium",
+                  "n_act_cheap", "n_act_total", "PERNOCT", "N_MENORES")
+fixed_sets <- list(CART_8 = cart8, plan = plan, plan_gastos = plan_gastos, amplio = pool)
+sizes <- c(8L, 16L, 24L, 40L, 64L)
+candidate_sets <- function(ranking) {
+  ranked <- lapply(sizes, function(k) head(ranking, k))
+  c(fixed_sets, setNames(ranked, paste0("top_", sizes)))
+}
+
+datos_base <- datos_limpios %>%
+  select(all_of(c("ID", "df_type", target, pool))) %>%
+  mutate(across(all_of(c(target, numeric_vars)), ~ as.numeric(as.character(.x))))
+training <- filter(datos_base, df_type == "train")
+testing  <- filter(datos_base, df_type == "test")
+stopifnot(nrow(training) > 0L, nrow(testing) > 0L,
+          nrow(training) + nrow(testing) == nrow(datos_base),
+          !anyNA(datos_base$ID), !anyDuplicated(datos_base$ID),
+          all(is.finite(training[[target]])), all(training[[target]] >= 0))
+
+# 2. Reservar el 30% y crear 5 pliegues x 3 repeticiones dentro del 70%.
+set.seed(seed)
+in_train <- as.integer(createDataPartition(log1p(training[[target]]), p = 0.70, list = FALSE))
+train_internal <- training[in_train, , drop = FALSE]
+val_internal   <- training[-in_train, , drop = FALSE]
+set.seed(seed)
+cv_folds <- createMultiFolds(log1p(train_internal[[target]]), k = 5, times = 3)
+
+# 3. Ajustar XGBoost en euros. Cada pliegue aprende sus propios niveles nominales.
+# Los niveles nuevos y los valores ausentes siguen la rama para faltantes de XGBoost.
+encode_pair <- function(train, newdata, vars) {
+  x <- matrix(NA_real_, nrow(train), length(vars), dimnames = list(NULL, vars))
+  z <- matrix(NA_real_, nrow(newdata), length(vars), dimnames = list(NULL, vars))
+  for (v in vars) {
+    if (v %in% numeric_vars) {
+      x[, v] <- train[[v]]
+      z[, v] <- newdata[[v]]
+    } else {
+      a <- as.character(train[[v]])
+      levels_train <- unique(a[!is.na(a)])
+      x[, v] <- match(a, levels_train) - 1L
+      z[, v] <- match(as.character(newdata[[v]]), levels_train) - 1L
+    }
+  }
+  list(x = x, z = z)
+}
+dmatrix <- function(x, vars, y = NULL) {
+  xgb.DMatrix(x[, vars, drop = FALSE], label = y,
+              feature_types = ifelse(vars %in% numeric_vars, "q", "c"), nthread = 1L)
+}
+fit_boost <- function(dtrain, depth, child, rounds) {
+  set.seed(seed)
+  xgb.train(params = list(booster = "gbtree", objective = "reg:squarederror",
+                          tree_method = "hist", eta = 0.05, max_depth = depth, min_child_weight = child,
+                          subsample = 0.85, colsample_bytree = 0.9, lambda = 5, nthread = 1L),
+            data = dtrain, nrounds = rounds, verbose = 0L)
+}
+rank_features <- function(model) {
+  used <- xgb.importance(model = model)$Feature
+  c(as.character(used), setdiff(pool, used))
+}
+screen_depth <- 4L
+screen_child <- 8L
+round_grid <- c(125L, 250L, 450L, 700L)
+screen_grid <- data.frame(depth = screen_depth, child = screen_child)
+tune_grid <- data.frame(depth = c(2L, 3L, 3L, 5L, 5L),
+                        child = c(5L, 3L, 12L, 3L, 12L))
+
+# La clasificación por ganancia se calcula sólo con el entrenamiento de cada pliegue.
+score_fold <- function(j, finalists = NULL, ranks = NULL) {
+  idx <- cv_folds[[j]]
+  a <- train_internal[idx, , drop = FALSE]
+  b <- train_internal[-idx, , drop = FALSE]
+  enc <- encode_pair(a, b, pool)
+  screening <- is.null(finalists)
+  if (screening) {
+    full <- fit_boost(dmatrix(enc$x, pool, a[[target]]), screen_depth, screen_child, max(round_grid))
+    ranking <- rank_features(full)
+  } else {
+    ranking <- ranks[[j]]
+  }
+  sets <- candidate_sets(ranking)
+  if (!screening) sets <- sets[finalists]
+  grid <- if (screening) screen_grid else tune_grid
+  rows <- list()
+  for (name in names(sets)) {
+    vars <- sets[[name]]
+    dx <- dmatrix(enc$x, vars, a[[target]])
+    dz <- dmatrix(enc$z, vars)
+    for (i in seq_len(nrow(grid))) {
+      model <- if (screening && name == "amplio") full else
+        fit_boost(dx, grid$depth[i], grid$child[i], max(round_grid))
+      for (n in round_grid) {
+        pred <- pmax(0, predict(model, dz, iterationrange = c(1L, n)))
+        err <- pred - b[[target]]
+        rows[[length(rows) + 1L]] <- data.frame(
+          fold = j, conjunto = name, depth = grid$depth[i], child = grid$child[i],
+          rounds = n, rmse = sqrt(mean(err^2)), mae = mean(abs(err)))
+      }
+    }
+  }
+  list(rank = ranking, scores = do.call(rbind, rows))
+}
+summarize_cv <- function(results) {
+  bind_rows(lapply(results, "[[", "scores")) %>%
+    group_by(conjunto, depth, child, rounds) %>%
+    summarize(CV_RMSE_euros = mean(rmse), CV_MAE_euros = mean(mae), .groups = "drop") %>%
+    arrange(CV_RMSE_euros, rounds, depth, conjunto)
+}
+
+# 4. Comparar nueve conjuntos y afinar los dos primeros sobre los mismos 15 remuestreos.
+select_boost <- function() {
+  cores <- parallel::detectCores()
+  workers <- if (is.na(cores)) 1L else max(1L, min(4L, cores - 1L))
+  run <- lapply
+  if (workers > 1L) {
+    cl <- parallel::makePSOCKcluster(workers)
+    on.exit(parallel::stopCluster(cl), add = TRUE)
+    parallel::clusterEvalQ(cl, library(xgboost))
+    parallel::clusterExport(cl, c("train_internal", "cv_folds", "target", "seed", "pool",
+                                  "numeric_vars", "fixed_sets", "sizes", "candidate_sets", "encode_pair", "dmatrix",
+                                  "fit_boost", "rank_features", "round_grid", "screen_depth", "screen_child",
+                                  "screen_grid", "tune_grid", "score_fold"), envir = environment(score_fold))
+    run <- function(X, FUN, ...) parallel::parLapply(cl, X, FUN, ...)
+  }
+  j <- seq_along(cv_folds)
+  first <- run(j, score_fold)
+  screen <- summarize_cv(first)
+  finalists <- head(unique(screen$conjunto), 2L)
+  message("Finalistas por RMSE en euros: ", paste(finalists, collapse = ", "))
+  second <- run(j, score_fold, finalists = finalists, ranks = lapply(first, "[[", "rank"))
+  bind_rows(screen, summarize_cv(second)) %>% arrange(CV_RMSE_euros, rounds, depth, conjunto)
+}
+
+cv_results <- select_boost()
+comparacion <- cv_results %>% group_by(conjunto) %>%
+  slice_min(CV_RMSE_euros, n = 1, with_ties = FALSE) %>%
+  ungroup() %>% arrange(CV_RMSE_euros)
+print(as.data.frame(comparacion), digits = 7, row.names = FALSE)
+best <- cv_results[1L, ]
+# Fijar las variables con el 70%, antes de examinar el error del 30%.
+if (best$conjunto %in% names(fixed_sets)) {
+  best_vars <- fixed_sets[[best$conjunto]]
+} else {
+  enc70 <- encode_pair(train_internal, train_internal[0, ], pool)
+  rank_model <- fit_boost(dmatrix(enc70$x, pool, train_internal[[target]]),
+                          screen_depth, screen_child, max(round_grid))
+  best_vars <- candidate_sets(rank_features(rank_model))[[best$conjunto]]
+}
+message("Predictores seleccionados (", length(best_vars), "): ", paste(best_vars, collapse = ", "))
+
+enc_val <- encode_pair(train_internal, val_internal, best_vars)
+val_model <- fit_boost(dmatrix(enc_val$x, best_vars, train_internal[[target]]),
+                       best$depth, best$child, best$rounds)
+pred_val <- pmax(0, as.numeric(predict(val_model, dmatrix(enc_val$z, best_vars))))
+err_val <- pred_val - val_internal[[target]]
+stopifnot(length(err_val) == nrow(val_internal), all(is.finite(err_val)))
+resumen <- mutate(best, Val_RMSE_euros = sqrt(mean(err_val^2)), Val_MAE_euros = mean(abs(err_val)))
+print(as.data.frame(resumen), digits = 7, row.names = FALSE)
+
+# 5. Reajustar un solo XGBoost con todas las filas etiquetadas y la selección fijada.
+enc_final <- encode_pair(training, testing, best_vars)
+final_model <- fit_boost(dmatrix(enc_final$x, best_vars, training[[target]]),
+                         best$depth, best$child, best$rounds)
+pred_test <- pmax(0, as.numeric(predict(final_model, dmatrix(enc_final$z, best_vars))))
+importance_final <- xgb.importance(model = final_model)
+print(head(importance_final[, c("Feature", "Gain")], 10L))
+
+# 6. Exportar una predicción no negativa en euros por ID, en el orden original del test.
+stopifnot(length(pred_test) == nrow(testing), all(is.finite(pred_test)), all(pred_test >= 0))
+output_df <- tibble::tibble(ID = testing$ID, GASTOFI_TOTAL = pred_test)
+if (!dir.exists(dirname(output_path))) dir.create(dirname(output_path), recursive = TRUE)
+write_csv(output_df, output_path)
+message("XGBoost. Predicciones: ", nrow(output_df), ". CSV: ", output_path)
