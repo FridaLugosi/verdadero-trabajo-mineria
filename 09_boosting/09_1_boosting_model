@@ -1,0 +1,201 @@
+library(caret)
+library(xgboost)
+library(dplyr)
+library(readr)
+library(doParallel)
+
+target <- "LOG_GAST_OF_TOTAL"   # Target variable in training set
+
+# 1. Datasets setup (uses `raw` from your first script so engineered vars & factors exist)
+datos_base <- raw %>% select(-GASTOFI_TOTAL)
+
+training <- datos_base %>% filter(df_type == "train")
+testing  <- datos_base %>% filter(df_type == "test")
+
+# Partition training set: 70% internal train, 30% internal validation
+set.seed(123)
+in_train <- createDataPartition(training[[target]], p = 0.70, list = FALSE)
+
+train_internal <- training[in_train, ]
+val_internal   <- training[-in_train, ]
+
+# 2. Custom caret wrapper compatible with xgboost >= 2.x/3.x
+xgb_custom <- getModelInfo("xgbTree", regex = FALSE)[[1]]
+xgb_custom$loop <- NULL  # Avoid submodel prediction mismatch
+
+xgb_custom$fit <- function(x, y, wts, param, lev, last, classProbs, ...) {
+  dtrain <- xgboost::xgb.DMatrix(data = as.matrix(x), label = y)
+  params <- list(
+    objective        = "reg:squarederror",
+    max_depth        = param$max_depth,
+    eta              = param$eta,
+    gamma            = param$gamma,
+    colsample_bytree = param$colsample_bytree,
+    min_child_weight = param$min_child_weight,
+    subsample        = param$subsample,
+    lambda           = 1,    # L2 regularization (increase e.g. to 2-5 if Val_RMSE >> CV_RMSE)
+    alpha            = 0.1,  # L1 regularization (helps shrink noisy one-hot dummies)
+    nthread          = 1     # Critical: avoids CPU contention with doParallel
+  )
+  bst <- xgboost::xgb.train(
+    params  = params,
+    data    = dtrain,
+    nrounds = param$nrounds,
+    verbose = 0
+  )
+  list(bst = bst) # Plain list allows caret to safely attach $xNames
+}
+
+xgb_custom$predict <- function(modelFit, newdata, submodels = NULL) {
+  dnew <- xgboost::xgb.DMatrix(data = as.matrix(newdata))
+  predict(modelFit$bst, dnew)
+}
+
+# 3. Training configuration
+ctrl <- trainControl(
+  method        = "repeatedcv",
+  number        = 5,
+  repeats       = 3,
+  allowParallel = TRUE
+)
+
+models_list           <- list()
+val_predictions_list  <- list()
+test_predictions_list <- list()
+results_df            <- data.frame()
+
+# Expanded XGBoost tuning grid (best used on your top 1-2 variable sets)
+xgb_grid <- expand.grid(
+  nrounds          = c(300, 600, 1000),
+  max_depth        = c(3, 5, 7),
+  eta              = c(0.01, 0.03, 0.05),
+  gamma            = c(0, 0.1, 0.5),
+  colsample_bytree = c(0.6, 0.8),
+  min_child_weight = c(1, 5, 10),
+  subsample        = 0.8
+)
+
+# Parallel processing setup with clean exit handler
+cl <- makePSOCKcluster(max(1, parallel::detectCores() - 1))
+registerDoParallel(cl)
+on.exit({
+  try(stopCluster(cl), silent = TRUE)
+  registerDoSEQ()
+}, add = TRUE)
+
+# Ensure workers have required packages loaded
+clusterEvalQ(cl, {
+  library(caret)
+  library(xgboost)
+  library(dplyr)
+})
+
+# 4. Iteration over variable sets
+for (set_name in names(sets)) {
+  
+  vars_set <- sets[[set_name]]
+  
+  # Select predictors for internal train, validation & testing
+  train_x  <- train_internal %>% select(all_of(vars_set))
+  val_sub  <- val_internal   %>% select(all_of(vars_set))
+  test_sub <- testing        %>% select(all_of(vars_set))
+  
+  # Align factor levels so one-hot encoding matches across train, val, and test
+  val_aligned  <- alinear_factores(train_x, val_sub)
+  test_aligned <- alinear_factores(train_x, test_sub)
+  
+  train_sub <- val_aligned$train
+  val_sub   <- val_aligned$nuevo
+  test_sub  <- test_aligned$nuevo
+  
+  # Convert character columns to factors & drop unused factor levels
+  train_sub <- train_sub %>%
+    mutate(across(where(is.character), as.factor)) %>%
+    droplevels()
+  
+  val_sub <- val_sub %>%
+    mutate(across(where(is.character), as.factor))
+  
+  test_sub <- test_sub %>%
+    mutate(across(where(is.character), as.factor))
+  
+  # Remove zero-variance / single-level predictors
+  nzv <- nearZeroVar(train_sub, saveMetrics = TRUE)
+  valid_cols <- rownames(nzv)[!nzv$zeroVar]
+  
+  train_sub <- train_sub %>% select(all_of(valid_cols))
+  val_sub   <- val_sub   %>% select(all_of(valid_cols))
+  test_sub  <- test_sub  %>% select(all_of(valid_cols))
+  
+  # One-hot encode factors into numeric matrices using train_sub's schema
+  dmy <- dummyVars(~ ., data = train_sub, fullRank = FALSE)
+  
+  train_mat <- predict(dmy, newdata = train_sub)
+  val_mat   <- predict(dmy, newdata = val_sub)
+  test_mat  <- predict(dmy, newdata = test_sub)
+  
+  train_y <- train_internal[[target]]
+  
+  set.seed(123)
+  model <- train(
+    x         = train_mat,
+    y         = train_y,
+    method    = xgb_custom,
+    trControl = ctrl,
+    metric    = "RMSE",
+    tuneGrid  = xgb_grid
+  )
+  
+  models_list[[set_name]] <- model
+  
+  # Predict on 30% validation set (evaluate against actual ground truth)
+  val_preds <- predict(model, newdata = val_mat)
+  val_predictions_list[[set_name]] <- val_preds
+  
+  # Predict on final unlabeled test set
+  test_preds <- predict(model, newdata = test_mat)
+  test_predictions_list[[set_name]] <- test_preds
+  
+  # Extract cross-validation performance metrics from internal train
+  best_tune_idx <- which.min(model$results$RMSE)
+  best_cv_rmse  <- model$results$RMSE[best_tune_idx]
+  best_cv_mae   <- model$results$MAE[best_tune_idx]
+  
+  # Compute holdout performance metrics against actual validation target values
+  actual_val  <- val_internal[[target]]
+  val_metrics <- postResample(pred = val_preds, obs = actual_val)
+  
+  results_df <- rbind(results_df, data.frame(
+    Set            = set_name,
+    Num_Variables  = length(valid_cols),
+    Best_nrounds   = model$bestTune$nrounds,
+    Best_depth     = model$bestTune$max_depth,
+    Best_eta       = model$bestTune$eta,
+    Best_gamma     = model$bestTune$gamma,
+    Best_colsample = model$bestTune$colsample_bytree,
+    Best_min_child = model$bestTune$min_child_weight,
+    CV_RMSE        = round(best_cv_rmse, 4),
+    CV_MAE         = round(best_cv_mae, 4),
+    Val_RMSE       = round(val_metrics["RMSE"], 4),
+    Val_MAE        = round(val_metrics["MAE"], 4)
+  ))
+}
+
+stopCluster(cl)
+registerDoSEQ()
+
+# 5. Comparative table sorted by 30% Validation RMSE
+results_df <- results_df[order(results_df$Val_RMSE), ]
+print("--- COMPARATIVA DE MODELOS XGBOOST POR CONJUNTO DE VARIABLES (CV & VALIDACIÓN) ---")
+print(results_df)
+
+# 6. Predict final test set using the best model set based on validation performance
+best_set_name <- results_df$Set[1]
+testing$pred_LOG_GAST_OF_TOTAL <- test_predictions_list[[best_set_name]]
+testing$pred_GASTOFI_TOTAL     <- exp(testing$pred_LOG_GAST_OF_TOTAL)
+
+output_df <- testing %>% select(ID, GASTOFI_TOTAL = pred_GASTOFI_TOTAL)
+
+# 7. Exportation
+write_csv(output_df, "~/Downloads/testing09.csv")
+message("File successfully exported to: ~/Downloads/testing09.csv")
