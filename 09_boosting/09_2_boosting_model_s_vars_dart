@@ -1,0 +1,132 @@
+# Ajustar el modelo DART seleccionado y escribir un envío de competición.
+# install.packages("xgboost")
+stopifnot(requireNamespace("xgboost", quietly = TRUE), packageVersion("xgboost") >= "3.0.0")
+
+seed <- 123L
+target <- "GASTOFI_TOTAL"
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) > 2L) stop("Uso: Rscript dart_viajes.R [datos.csv] [envio.csv]")
+output_path <- if (length(args) == 2L) path.expand(args[2L]) else path.expand("~/Downloads/testing_dart_viajes.csv")
+
+# En RStudio se puede usar datos_limpios ya cargado o elegir el CSV.
+if (length(args) || !exists("datos_limpios")) {
+  rutas <- c("datos_limpios(5).csv", path.expand("~/Downloads/datos_limpios(5).csv"))
+  ruta <- if (length(args)) path.expand(args[1L]) else rutas[file.exists(rutas)][1L]
+  if (is.na(ruta) && interactive()) ruta <- file.choose()
+  if (is.na(ruta)) stop("Cargue datos_limpios o indique la ruta del CSV.")
+  datos_limpios <- read.csv(ruta, check.names = FALSE, stringsAsFactors = FALSE,
+                            fileEncoding = "UTF-8", na.strings = c("", "NA"),
+                            colClasses = c(ID = "character", CCAA_RESIDENCIA = "character"))
+}
+datos <- as.data.frame(datos_limpios)
+base8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
+           "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS")
+stopifnot(all(c("ID", "df_type", target, base8) %in% names(datos)),
+          !anyDuplicated(names(datos)), !anyNA(datos$ID), !anyDuplicated(datos$ID),
+          all(datos$df_type %in% c("train", "test")))
+
+# Predictores de los modelos de referencia. Los seis GASTO_* son indicadores Sí/No.
+plan <- c(base8, "CCAADEST", "MOTIV", "TIPOVIAJ", "MIEMV", "PERNOCT", "ratio_menor",
+          "NESTR_PPAL", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "INGR_HOG", "EDAD",
+          "PAQUETE", "RESERV_ALOJA", "RESERV_TRANSP", "VIAJA_SOLO", "CCAA_RESIDENCIA")
+gasto_flags <- paste0("GASTO_", c("ALOJA", "TRANS", "BAREST", "ACT", "BIENDUR", "RESTO"))
+plan_gastos <- c(plan, gasto_flags, "n_act_total")
+
+# Lista explícita de predictores adicionales del CSV. CCAA_RESIDENCIA es un código nominal.
+extra <- c("PROVDEST", "VIAJA_PAREJA", "VIAJA_HIJOS", "VIAJA_OTROSFAMILIARES", "VIAJA_AMIGOS",
+           "VIAJA_COMPTRABAJO", "AVE", "PAQ_ALOJA", "PAQ_COMBEB", "PAQ_ACT", "BLOQUE_ETAPAS",
+           "PAGO_ALOJA", "PAGO_TRANS", "PAGO_MANUT", "PPAL_TRANSP_PAQ", "PPAL_ALOJA_PAQ",
+           "RESERV_PAQ", "SEXO", "TAMAMU", "URBA", "NACION", "ECIVIL", "CONV", "NIVELEST",
+           "RELAECON", "SITPROF", "TIPHOGAR", "MH", "VIVSEC", "ANT_TRANSP_ANT_LABEL",
+           "ANT_ALOJA_ANT_LABEL", "ANT_PAQ_ANT_LABEL", "VIAJE_TRABAJO",
+           "n_act_exp", "n_act_medium", "n_act_cheap", "N_MENORES")
+actividades <- paste0("ACTI_", c("GOLF", "DEPOR", "NAVEGA", "OTROSNAUTICOS", "CAZA", "SENDER",
+                                 "AVENTURA", "CABALLO", "OTROSDEPORTES", "ESPECDEPOR", "VISITASCULTU", "ESPECULTU",
+                                 "OTRASCULTU", "CIUDADES", "RURALES", "TEMATICOS", "RELAX", "JUEGOS", "GASTRO", "DIVER",
+                                 "RELIGION", "CONGRESOS", "AREASNATU", "PLAYA", "FAMILIA", "COMPRAS"))
+pool <- unique(c(plan_gastos, extra, actividades))
+numeric_vars <- c("NPERNOC", "MIEMV", "EDAD", "MH", "ratio_menor", "ANT_TRANSP_ANT_DIAS",
+                  "ANT_ALOJA_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "n_act_exp", "n_act_medium",
+                  "n_act_cheap", "n_act_total", "PERNOCT", "N_MENORES")
+stopifnot(all(pool %in% names(datos)))
+numericas <- intersect(pool, numeric_vars)
+a_numero <- function(x) {
+  if (is.numeric(x)) return(as.double(x))
+  z <- suppressWarnings(as.numeric(as.character(x)))
+  if (any(is.na(z) & !is.na(x))) stop("Valor no numérico en una columna numérica.")
+  z
+}
+datos[numericas] <- lapply(datos[numericas], a_numero)
+training <- datos[datos$df_type == "train", , drop = FALSE]
+testing  <- datos[datos$df_type == "test", , drop = FALSE]
+y <- a_numero(training[[target]])
+stopifnot(nrow(training) > 0L, nrow(testing) > 0L, all(is.finite(y)), all(y >= 0),
+          all(is.finite(datos$NPERNOC)), all(datos$NPERNOC >= 1))
+# Excluir identificadores, la respuesta y todas sus transformaciones.
+stopifnot(!any(c(target, "LOG_GAST_OF_TOTAL", "SPEND_PPERSON", "SPEND_PNIGHT", "ID", "df_type") %in% pool))
+
+dm_xgb <- function(m, vars, respuesta = NULL) {
+  tipos <- ifelse(vars %in% numeric_vars, "q", "c")
+  xgboost::xgb.DMatrix(m[, vars, drop = FALSE], label = respuesta, feature_types = tipos, nthread = 1L)
+}
+fit_xgb <- function(dx, profundidad, minimo, con_dropout = FALSE) {
+  params <- list(booster = "gbtree", objective = "reg:squarederror", tree_method = "hist",
+                 eta = 0.05, max_depth = profundidad, min_child_weight = minimo,
+                 subsample = 0.85, colsample_bytree = 0.9, lambda = 5, nthread = 1L)
+  if (con_dropout) {
+    # En 3.4.2 el booster de árboles acepta los parámetros DART directamente.
+    if (packageVersion("xgboost") < "3.4.2") params$booster <- "dart"
+    params$rate_drop <- 0.025
+    params$skip_drop <- 0.5
+    params$normalize_type <- "tree"
+  }
+  set.seed(seed)
+  xgboost::xgb.train(params, dx, nrounds = 700L, verbose = 0L)
+}
+codigos_xgb <- function(entreno, nuevo, vars) {
+  x <- matrix(NA_real_, nrow(entreno), length(vars), dimnames = list(NULL, vars))
+  z <- matrix(NA_real_, nrow(nuevo), length(vars), dimnames = list(NULL, vars))
+  for (v in vars) {
+    if (v %in% numeric_vars) {
+      x[, v] <- entreno[[v]]
+      z[, v] <- nuevo[[v]]
+    } else {
+      s <- as.character(entreno[[v]])
+      niveles <- unique(s[!is.na(s)])
+      x[, v] <- match(s, niveles) - 1L
+      z[, v] <- match(as.character(nuevo[[v]]), niveles) - 1L
+    }
+  }
+  list(x = x, z = z)
+}
+
+# El cribado original de XGBoost toma el 70% de cada cuartil de log1p(gasto).
+muestra_cribado <- function(y) {
+  limites <- unique(quantile(log1p(y), probs = seq(0, 1, length.out = 5L)))
+  grupo <- if (length(limites) > 1L) cut(log1p(y), limites, include.lowest = TRUE) else rep(1L, length(y))
+  set.seed(seed)
+  sort(unlist(lapply(split(seq_along(y), grupo), function(i) {
+    if (length(i) < 2L) return(i)
+    sample(i, ceiling(0.70 * length(i)))
+  }), use.names = FALSE))
+}
+
+# La criba usa árboles ordinarios. El dropout sólo se aplica al ajuste final.
+i <- muestra_cribado(y)
+criba <- codigos_xgb(training[i, , drop = FALSE], training[0, , drop = FALSE], pool)
+ranking <- fit_xgb(dm_xgb(criba$x, pool, y[i]), 4L, 8L)
+usadas <- as.character(xgboost::xgb.importance(model = ranking)$Feature)
+top64 <- head(unique(c(usadas, pool)), 64L)
+
+s <- sqrt(training$NPERNOC)
+enc <- codigos_xgb(training, testing, top64)
+dx <- dm_xgb(enc$x, top64, y / s)
+xgboost::setinfo(dx, "weight", s / mean(s))
+mod <- fit_xgb(dx, 5L, 12L, con_dropout = TRUE)
+p <- predict(mod, dm_xgb(enc$z, top64), training = FALSE, iterationrange = c(1L, 700L))
+pred <- pmax(0, as.numeric(p) * sqrt(testing$NPERNOC))
+stopifnot(length(pred) == nrow(testing), all(is.finite(pred)))
+dir.create(dirname(output_path), recursive = TRUE, showWarnings = FALSE)
+write.csv(data.frame(ID = testing$ID, GASTOFI_TOTAL = pred), output_path,
+          row.names = FALSE, fileEncoding = "UTF-8")
+message("Predicciones DART: ", output_path)
