@@ -1,3 +1,6 @@
+
+## NO PORQUE CODIFICA NO SABEMOS COMO CCAA
+
 # Comparar dos modelos de referencia y cambios concretos con RMSE en euros.
 # Instalación, si hace falta:
 # install.packages(c("lightgbm", "xgboost", "caret", "readr", "vctrs"))
