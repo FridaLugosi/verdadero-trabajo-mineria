@@ -1,0 +1,239 @@
+# Comparar dos modelos de referencia y cambios concretos con RMSE en euros.
+# Instalación, si hace falta:
+# install.packages(c("lightgbm", "xgboost", "caret", "readr", "vctrs"))
+
+library(lightgbm)
+library(xgboost)
+stopifnot(packageVersion("xgboost") >= "3.0.0")
+library(caret)
+library(readr)
+
+seed <- 123L
+target <- "GASTOFI_TOTAL"
+output_path <- path.expand("~/Downloads/testing_11_2.csv")
+
+# 1. Cargar los datos. En RStudio también se puede usar el objeto ya importado.
+if (!exists("datos_limpios")) {
+  rutas <- c("datos_limpios(3).csv", path.expand("~/Downloads/datos_limpios(3).csv"))
+  ruta <- rutas[file.exists(rutas)][1L]
+  if (is.na(ruta) && interactive()) ruta <- file.choose()
+  if (is.na(ruta)) stop("Indique la ruta del CSV en 'rutas' o cargue datos_limpios.")
+  datos_limpios <- read_csv(ruta, show_col_types = FALSE,
+                            col_types = cols(ID = col_character(), CCAA_RESIDENCIA = col_character()))
+}
+datos <- as.data.frame(datos_limpios)
+base8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
+           "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS")
+stopifnot(all(c("ID", "df_type", target, base8) %in% names(datos)),
+          !anyDuplicated(names(datos)), !anyNA(datos$ID), !anyDuplicated(datos$ID),
+          all(datos$df_type %in% c("train", "test")))
+
+# 2. Fijar los conjuntos que se utilizaron en los dos envíos anteriores.
+plan <- c(base8, "CCAADEST", "MOTIV", "TIPOVIAJ", "MIEMV", "PERNOCT", "ratio_menor",
+          "NESTR_PPAL", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "INGR_HOG", "EDAD",
+          "PAQUETE", "RESERV_ALOJA", "RESERV_TRANSP", "VIAJA_SOLO", "CCAA_RESIDENCIA")
+gasto_flags <- paste0("GASTO_", c("ALOJA", "TRANS", "BAREST", "ACT", "BIENDUR", "RESTO"))
+plan_gastos <- c(plan, gasto_flags, "n_act_total")
+
+# Lista explícita de predictores adicionales del CSV. CCAA_RESIDENCIA es un código nominal.
+extra <- c("PROVDEST", "VIAJA_PAREJA", "VIAJA_HIJOS", "VIAJA_OTROSFAMILIARES", "VIAJA_AMIGOS",
+           "VIAJA_COMPTRABAJO", "AVE", "PAQ_ALOJA", "PAQ_COMBEB", "PAQ_ACT", "BLOQUE_ETAPAS",
+           "PAGO_ALOJA", "PAGO_TRANS", "PAGO_MANUT", "PPAL_TRANSP_PAQ", "PPAL_ALOJA_PAQ",
+           "RESERV_PAQ", "SEXO", "TAMAMU", "URBA", "NACION", "ECIVIL", "CONV", "NIVELEST",
+           "RELAECON", "SITPROF", "TIPHOGAR", "MH", "VIVSEC", "ANT_TRANSP_ANT_LABEL",
+           "ANT_ALOJA_ANT_LABEL", "ANT_PAQ_ANT_LABEL", "VIAJE_TRABAJO",
+           "n_act_exp", "n_act_medium", "n_act_cheap", "N_MENORES")
+actividades <- paste0("ACTI_", c("GOLF", "DEPOR", "NAVEGA", "OTROSNAUTICOS", "CAZA", "SENDER",
+                                 "AVENTURA", "CABALLO", "OTROSDEPORTES", "ESPECDEPOR", "VISITASCULTU", "ESPECULTU",
+                                 "OTRASCULTU", "CIUDADES", "RURALES", "TEMATICOS", "RELAX", "JUEGOS", "GASTRO", "DIVER",
+                                 "RELIGION", "CONGRESOS", "AREASNATU", "PLAYA", "FAMILIA", "COMPRAS"))
+pool <- unique(c(plan_gastos, extra, actividades))
+numeric_vars <- c("NPERNOC", "MIEMV", "EDAD", "MH", "ratio_menor", "ANT_TRANSP_ANT_DIAS",
+                  "ANT_ALOJA_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "n_act_exp", "n_act_medium",
+                  "n_act_cheap", "n_act_total", "PERNOCT", "N_MENORES")
+referencia_amplia <- c(pool, "LOG_NPERNOC", "LOG_PERNOCT")
+stopifnot(all(referencia_amplia %in% names(datos)))
+amplio <- intersect(names(datos), referencia_amplia)
+
+# Una variable de viaje calculada sólo con el origen y el destino.
+# Códigos del INE: https://www.ine.es/daco/daco42/codmun/cod_ccaa_provincia.htm
+ccaa <- c("Andalucía", "Aragón", "Asturias, Principado de", "Balears, Illes",
+          "Canarias", "Cantabria", "Castilla y León", "Castilla - La Mancha", "Cataluña",
+          "Comunitat Valenciana", "Extremadura", "Galicia", "Madrid, Comunidad de",
+          "Murcia, Región de", "Navarra, Comunidad Foral de", "País Vasco",
+          "Rioja, La", "Ceuta", "Melilla")
+normalizar <- function(x) gsub("[[:space:]-]+", " ", tolower(trimws(as.character(x))))
+origen <- suppressWarnings(as.integer(as.character(datos$CCAA_RESIDENCIA)))
+destino <- match(normalizar(datos$CCAADEST), normalizar(c(ccaa, "Extranjero")))
+stopifnot(all(is.na(datos$CCAA_RESIDENCIA) | origen %in% seq_along(ccaa)),
+          all(is.na(datos$CCAADEST) | !is.na(destino)))
+datos$MISMA_CCAA <- as.numeric(origen == destino)
+
+# Tipos del CSV de viajes. CCAA_RESIDENCIA es un código nominal, incluso si R lo lee como entero.
+numericas <- intersect(amplio, c(
+  "NPERNOC", "ANT_ALOJA_ANT_DIAS", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS",
+  "MIEMV", "EDAD", "MH", "LOG_NPERNOC", "ratio_menor", "PERNOCT", "LOG_PERNOCT",
+  "N_MENORES", "n_act_exp", "n_act_medium", "n_act_cheap", "n_act_total"
+))
+a_numero <- function(x) {
+  if (is.numeric(x)) return(as.double(x))
+  z <- suppressWarnings(as.numeric(as.character(x)))
+  if (any(is.na(z) & !is.na(x))) stop("Valor no numérico en una columna numérica.")
+  z
+}
+datos[numericas] <- lapply(datos[numericas], a_numero)
+training <- datos[datos$df_type == "train", , drop = FALSE]
+testing  <- datos[datos$df_type == "test", , drop = FALSE]
+y <- a_numero(training[[target]])
+stopifnot(nrow(training) > 0L, nrow(testing) > 0L, all(is.finite(y)), all(y >= 0))
+
+# Codificación one-hot aprendida en el entrenamiento de cada pliegue.
+# Una categoría nueva recibe ceros en los indicadores de esa variable. Los NA
+# numéricos se conservan para LightGBM. Las columnas mantienen el mismo orden.
+matrices <- function(entreno, nuevo, vars) {
+  x <- z <- vector("list", length(vars))
+  for (j in seq_along(vars)) {
+    v <- vars[j]
+    if (v %in% numericas) {
+      x[[j]] <- entreno[[v]]
+      z[[j]] <- nuevo[[v]]
+    } else {
+      valores <- as.character(entreno[[v]])
+      niveles <- unique(valores)
+      codificar <- function(a) {
+        codigos <- match(a, niveles, nomatch = 0L)
+        outer(codigos, seq_along(niveles), FUN = "==")
+      }
+      x[[j]] <- codificar(valores)
+      z[[j]] <- codificar(as.character(nuevo[[v]]))
+    }
+  }
+  x <- do.call(cbind, x)
+  z <- do.call(cbind, z)
+  storage.mode(x) <- "double"
+  storage.mode(z) <- "double"
+  list(x = unname(x), z = unname(z))
+}
+
+# 3. Reproducir el procedimiento XGBoost del modelo con RMSE público 195.96589.
+# La criba por ganancia usa un 70% estratificado de las filas de entrenamiento
+# disponibles en cada ajuste. La predicción usa el modelo reajustado en todas ellas.
+dm_xgb <- function(m, vars, respuesta = NULL) {
+  tipos <- ifelse(vars %in% c(numeric_vars, "MISMA_CCAA"), "q", "c")
+  xgboost::xgb.DMatrix(m[, vars, drop = FALSE], label = respuesta, feature_types = tipos, nthread = 1L)
+}
+fit_xgb <- function(dx, profundidad, minimo) {
+  set.seed(seed)
+  xgboost::xgb.train(
+    params = list(booster = "gbtree", objective = "reg:squarederror", tree_method = "hist",
+                  eta = 0.05, max_depth = profundidad, min_child_weight = minimo,
+                  subsample = 0.85, colsample_bytree = 0.9, lambda = 5, nthread = 1L),
+    data = dx, nrounds = 700L, verbose = 0L)
+}
+codigos_xgb <- function(entreno, nuevo, vars) {
+  x <- matrix(NA_real_, nrow(entreno), length(vars), dimnames = list(NULL, vars))
+  z <- matrix(NA_real_, nrow(nuevo), length(vars), dimnames = list(NULL, vars))
+  for (v in vars) {
+    if (v %in% c(numeric_vars, "MISMA_CCAA")) {
+      x[, v] <- entreno[[v]]
+      z[, v] <- nuevo[[v]]
+    } else {
+      s <- as.character(entreno[[v]])
+      niveles <- unique(s[!is.na(s)])
+      x[, v] <- match(s, niveles) - 1L
+      z[, v] <- match(as.character(nuevo[[v]]), niveles) - 1L
+    }
+  }
+  list(x = x, z = z)
+}
+modelos <- c("XGB_top64", "XGB_top64_region", "LGB_31", "LGB_31_region", "LGB_regularizado")
+predecir_modelos <- function(entreno, nuevo, respuesta, candidatos = modelos) {
+  salida <- matrix(NA_real_, nrow(nuevo), length(candidatos), dimnames = list(NULL, candidatos))
+  if (any(startsWith(candidatos, "XGB"))) {
+    set.seed(seed)
+    i <- as.integer(caret::createDataPartition(log1p(respuesta), p = 0.70, list = FALSE))
+    cribado <- codigos_xgb(entreno[i, , drop = FALSE], entreno[0, , drop = FALSE], pool)
+    ranking <- fit_xgb(dm_xgb(cribado$x, pool, respuesta[i]), 4L, 8L)
+    usadas <- as.character(xgboost::xgb.importance(model = ranking)$Feature)
+    top64 <- head(unique(c(usadas, pool)), 64L)
+    enc <- codigos_xgb(entreno, nuevo, c(top64, "MISMA_CCAA"))
+    for (nombre in candidatos[startsWith(candidatos, "XGB")]) {
+      vars <- if (nombre == "XGB_top64_region") c(top64, "MISMA_CCAA") else top64
+      mod <- fit_xgb(dm_xgb(enc$x, vars, respuesta), 5L, 12L)
+      salida[, nombre] <- pmax(0, as.numeric(predict(mod, dm_xgb(enc$z, vars))))
+    }
+  }
+  if (any(startsWith(candidatos, "LGB"))) {
+    enc <- matrices(entreno, nuevo, amplio)
+    for (nombre in candidatos[startsWith(candidatos, "LGB")]) {
+      x <- enc$x
+      z <- enc$z
+      if (nombre == "LGB_31_region") {
+        x <- unname(cbind(x, entreno$MISMA_CCAA))
+        z <- unname(cbind(z, nuevo$MISMA_CCAA))
+      }
+      regularizado <- nombre == "LGB_regularizado"
+      params <- list(objective = "regression", metric = "rmse", learning_rate = 0.05,
+                     num_leaves = if (regularizado) 15L else 31L,
+                     min_data_in_leaf = if (regularizado) 35L else 15L,
+                     lambda_l2 = 5, seed = seed, deterministic = TRUE, force_col_wise = TRUE,
+                     num_threads = 2L, verbosity = -1L)
+      mod <- lightgbm::lgb.train(params, lightgbm::lgb.Dataset(x, label = respuesta),
+                                 nrounds = 450L, verbose = -1L)
+      salida[, nombre] <- pmax(0, as.numeric(predict(mod, z)))
+    }
+  }
+  stopifnot(all(is.finite(salida)))
+  salida
+}
+
+# 4. Validación cruzada agrupada 5 x 2. Cada fila se predice una vez por
+# repetición. El mismo perfil completo se queda en un solo pliegue.
+perfil <- as.integer(vctrs::vec_group_id(training[amplio]))
+gasto_perfil <- as.numeric(tapply(y, perfil, mean))
+semillas_cv <- c(2026L, 2027L)
+oof <- array(NA_real_, c(nrow(training), length(modelos), length(semillas_cv)),
+             dimnames = list(NULL, modelos, paste0("Rep", seq_along(semillas_cv))))
+for (r in seq_along(semillas_cv)) {
+  set.seed(semillas_cv[r])
+  k_perfil <- caret::createFolds(log1p(gasto_perfil), k = 5L, list = FALSE)
+  fold <- k_perfil[perfil]
+  stopifnot(!anyNA(fold), length(unique(fold)) == 5L)
+  for (k in seq_len(5L)) {
+    a <- which(fold != k)
+    b <- which(fold == k)
+    oof[b, , r] <- predecir_modelos(training[a, , drop = FALSE], training[b, , drop = FALSE], y[a])
+    message(sprintf("Repetición %d | pliegue %d de 5 completado", r, k))
+  }
+}
+stopifnot(all(is.finite(oof)))
+# Colapsar repeticiones sumando errores cuadrados, sin promediar las predicciones.
+err2 <- sweep(oof, 1L, y, "-")^2
+por_rep <- sqrt(apply(err2, c(2L, 3L), mean))
+rmse <- sqrt(apply(err2, 2L, mean))
+largos <- which(training$NPERNOC > 14)
+resumen <- data.frame(modelo = modelos, RMSE_euros = unname(rmse[modelos]),
+                      por_rep[modelos, , drop = FALSE], row.names = NULL)
+if (length(largos)) {
+  resumen$RMSE_mas_14_noches <- unname(sqrt(apply(err2[largos, , , drop = FALSE], 2L, mean))[modelos])
+}
+resumen$Delta_vs_XGB <- resumen$RMSE_euros - unname(rmse["XGB_top64"])
+resumen <- resumen[order(resumen$RMSE_euros), ]
+print(resumen, row.names = FALSE, digits = 7)
+
+# 5. El envío XGB es la referencia pública. Para cambiar, exigir una mejora en
+# las dos repeticiones frente a XGB y, para LightGBM, también frente a LGB_31.
+# Las dos repeticiones comparten viajes y sirven para comprobar la estabilidad.
+padres <- c(XGB_top64_region = "XGB_top64", LGB_31_region = "LGB_31",
+            LGB_regularizado = "LGB_31")
+mejora <- vapply(names(padres), function(m) {
+  all(por_rep[m, ] < pmin(por_rep["XGB_top64", ], por_rep[padres[[m]], ]))
+}, logical(1))
+candidatos <- names(padres)[mejora]
+ganador <- if (length(candidatos)) candidatos[which.min(rmse[candidatos])] else "XGB_top64"
+pred <- as.numeric(predecir_modelos(training, testing, y, ganador))
+stopifnot(length(pred) == nrow(testing), all(is.finite(pred)), all(pred >= 0))
+salida <- data.frame(ID = testing$ID, GASTOFI_TOTAL = pred)
+dir.create(dirname(output_path), recursive = TRUE, showWarnings = FALSE)
+readr::write_csv(salida, output_path)
+message("Modelo elegido para el envío: ", ganador, ". Predicciones: ", output_path)
