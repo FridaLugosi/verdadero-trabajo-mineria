@@ -1,0 +1,162 @@
+# LightGBM para predecir GASTOFI_TOTAL directamente en euros.
+# Instalación, si hace falta:
+# install.packages(c("lightgbm", "caret", "readr", "vctrs"))
+
+library(lightgbm)
+library(caret)
+library(readr)
+
+seed <- 123L
+target <- "GASTOFI_TOTAL"
+output_path <- path.expand("~/Downloads/testing_lightgbm.csv")
+
+# 1. Cargar los datos. En RStudio también se puede usar el objeto ya importado.
+if (!exists("datos_limpios")) {
+  rutas <- c("datos_limpios(3).csv", path.expand("~/Downloads/datos_limpios(3).csv"))
+  ruta <- rutas[file.exists(rutas)][1L]
+  if (is.na(ruta) && interactive()) ruta <- file.choose()
+  if (is.na(ruta)) stop("Indique la ruta del CSV en 'rutas' o cargue datos_limpios.")
+  datos_limpios <- read_csv(ruta, show_col_types = FALSE,
+                            col_types = cols(ID = col_character(), CCAA_RESIDENCIA = col_character()))
+}
+datos <- as.data.frame(datos_limpios)
+base8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
+           "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS")
+stopifnot(all(c("ID", "df_type", target, base8) %in% names(datos)),
+          !anyDuplicated(names(datos)), !anyNA(datos$ID), !anyDuplicated(datos$ID),
+          all(datos$df_type %in% c("train", "test")))
+
+# 2. Definir los cuatro conjuntos antes de comparar sus errores.
+excluir <- c("ID", "df_type", target, "LOG_GAST_OF_TOTAL", "SPEND_PPERSON", "SPEND_PNIGHT")
+amplio <- setdiff(names(datos), excluir)
+indicadores_gasto <- grep("^GASTO_", amplio, value = TRUE)
+gasto_pago_actividad <- grep("^(GASTO_|PAGO_|ACTI_|n_act_)", amplio, value = TRUE)
+conjuntos <- list(
+  Referencia_8 = base8,
+  Sin_gasto_pago_actividad = setdiff(amplio, gasto_pago_actividad),
+  Sin_indicadores_gasto = setdiff(amplio, indicadores_gasto),
+  Amplio = amplio
+)
+# Si el reglamento excluye los indicadores GASTO_*, active la línea siguiente.
+# conjuntos$Amplio <- NULL
+
+# Tipos del CSV de viajes. CCAA_RESIDENCIA es un código nominal, incluso si R lo lee como entero.
+numericas <- intersect(amplio, c(
+  "NPERNOC", "ANT_ALOJA_ANT_DIAS", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS",
+  "MIEMV", "EDAD", "MH", "LOG_NPERNOC", "ratio_menor", "PERNOCT", "LOG_PERNOCT",
+  "N_MENORES", "n_act_exp", "n_act_medium", "n_act_cheap", "n_act_total"
+))
+a_numero <- function(x) {
+  if (is.numeric(x)) return(as.double(x))
+  z <- suppressWarnings(as.numeric(as.character(x)))
+  if (any(is.na(z) & !is.na(x))) stop("Valor no numérico en una columna numérica.")
+  z
+}
+datos[numericas] <- lapply(datos[numericas], a_numero)
+training <- datos[datos$df_type == "train", , drop = FALSE]
+testing  <- datos[datos$df_type == "test", , drop = FALSE]
+y <- a_numero(training[[target]])
+stopifnot(nrow(training) > 0L, nrow(testing) > 0L, all(is.finite(y)), all(y >= 0))
+
+# 3. Reservar aproximadamente el 30% de los perfiles. Dentro del 70% restante,
+# crear cinco pliegues comunes. El gasto medio del perfil sirve para estratificar.
+perfil <- as.integer(vctrs::vec_group_id(training[amplio]))
+gasto_perfil <- as.numeric(tapply(y, perfil, mean))
+set.seed(seed)
+perfiles_des <- as.integer(createDataPartition(log1p(gasto_perfil), p = 0.70, list = FALSE))
+des <- which(perfil %in% perfiles_des)
+val <- which(!perfil %in% perfiles_des)
+set.seed(seed)
+fold_perfil <- createFolds(log1p(gasto_perfil[perfiles_des]), k = 5L, list = FALSE)
+fold_des <- fold_perfil[match(perfil[des], perfiles_des)]
+stopifnot(length(val) > 0L, !anyNA(fold_des), length(unique(fold_des)) == 5L)
+message("Desarrollo: ", length(des), " viajes. Validación reservada: ", length(val), " viajes.")
+
+# 4. Codificación one-hot aprendida en el entrenamiento de cada pliegue.
+# Una categoría nueva recibe ceros en los indicadores de esa variable. Los NA
+# numéricos se conservan para LightGBM. Las columnas mantienen el mismo orden.
+matrices <- function(entreno, nuevo, vars) {
+  x <- z <- vector("list", length(vars))
+  for (j in seq_along(vars)) {
+    v <- vars[j]
+    if (v %in% numericas) {
+      x[[j]] <- entreno[[v]]
+      z[[j]] <- nuevo[[v]]
+    } else {
+      valores <- as.character(entreno[[v]])
+      niveles <- unique(valores)
+      codificar <- function(a) {
+        codigos <- match(a, niveles, nomatch = 0L)
+        outer(codigos, seq_along(niveles), FUN = "==")
+      }
+      x[[j]] <- codificar(valores)
+      z[[j]] <- codificar(as.character(nuevo[[v]]))
+    }
+  }
+  x <- do.call(cbind, x)
+  z <- do.call(cbind, z)
+  storage.mode(x) <- "double"
+  storage.mode(z) <- "double"
+  list(x = unname(x), z = unname(z))
+}
+
+ajustar <- function(dtrain, hojas, rondas) {
+  params <- list(objective = "regression", metric = "rmse", learning_rate = 0.05,
+                 num_leaves = as.integer(hojas), min_data_in_leaf = 15L, lambda_l2 = 5,
+                 seed = seed, deterministic = TRUE, force_col_wise = TRUE,
+                 num_threads = 2L, verbosity = -1L)
+  lgb.train(params = params, data = dtrain, nrounds = as.integer(rondas), verbose = -1L)
+}
+predecir <- function(modelo, z, rondas) {
+  pred <- as.numeric(predict(modelo, z, num_iteration = as.integer(rondas)))
+  stopifnot(length(pred) == nrow(z), all(is.finite(pred)))
+  pmax(0, pred)
+}
+
+# 5. Medir el RMSE sobre todas las predicciones fuera de pliegue.
+# Un ajuste de 450 rondas permite evaluar tanto 220 como 450 rondas.
+grid <- expand.grid(conjunto = names(conjuntos), hojas = c(7L, 15L, 31L),
+                    rondas = c(220L, 450L), stringsAsFactors = FALSE)
+sse <- numeric(nrow(grid))
+for (k in seq_len(5L)) {
+  a <- des[fold_des != k]
+  b <- des[fold_des == k]
+  for (nombre in names(conjuntos)) {
+    m <- matrices(training[a, , drop = FALSE], training[b, , drop = FALSE], conjuntos[[nombre]])
+    dtrain <- lgb.Dataset(m$x, label = y[a])
+    for (h in unique(grid$hojas)) {
+      filas <- which(grid$conjunto == nombre & grid$hojas == h)
+      modelo <- ajustar(dtrain, h, max(grid$rondas[filas]))
+      for (j in filas) {
+        pred <- predecir(modelo, m$z, grid$rondas[j])
+        sse[j] <- sse[j] + sum((y[b] - pred)^2)
+      }
+    }
+  }
+  message("Pliegue ", k, " de 5 completado.")
+}
+grid$CV_RMSE_euros <- sqrt(sse / length(des))
+grid$n_vars <- unname(lengths(conjuntos)[grid$conjunto])
+grid <- grid[order(grid$CV_RMSE_euros, grid$n_vars, grid$rondas, grid$hojas), ]
+mejores <- grid[!duplicated(grid$conjunto), ]
+ganador <- mejores[1L, , drop = FALSE]
+print(mejores, row.names = FALSE, digits = 7)
+
+# 6. Evaluar el ganador una vez en el 30% reservado y reajustarlo con todo el train.
+predecir_ganador <- function(filas_train, nuevo) {
+  vars <- conjuntos[[ganador$conjunto[[1L]]]]
+  m <- matrices(training[filas_train, , drop = FALSE], nuevo, vars)
+  modelo <- ajustar(lgb.Dataset(m$x, label = y[filas_train]), ganador$hojas, ganador$rondas)
+  predecir(modelo, m$z, ganador$rondas)
+}
+pred_val <- predecir_ganador(des, training[val, , drop = FALSE])
+message(sprintf("Ganador: %s | %d hojas | %d rondas | CV: %.2f euros | Validación: %.2f euros",
+                ganador$conjunto, ganador$hojas, ganador$rondas, ganador$CV_RMSE_euros,
+                sqrt(mean((y[val] - pred_val)^2))))
+
+pred_test <- predecir_ganador(seq_len(nrow(training)), testing)
+salida <- data.frame(ID = testing$ID, GASTOFI_TOTAL = pred_test)
+stopifnot(identical(salida$ID, testing$ID), nrow(salida) == nrow(testing))
+dir.create(dirname(output_path), recursive = TRUE, showWarnings = FALSE)
+write_csv(salida, output_path)
+message("Predicciones guardadas en ", output_path)
