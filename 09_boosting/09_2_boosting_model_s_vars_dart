@@ -6,7 +6,7 @@ seed <- 123L
 target <- "GASTOFI_TOTAL"
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) > 2L) stop("Uso: Rscript dart_viajes.R [datos.csv] [envio.csv]")
-output_path <- if (length(args) == 2L) path.expand(args[2L]) else path.expand("~/Downloads/testing_dart_viajes.csv")
+output_path <- if (length(args) == 2L) path.expand(args[2L]) else path.expand("~/Downloads/testing_14.csv")
 
 # En RStudio se puede usar datos_limpios ya cargado o elegir el CSV.
 if (length(args) || !exists("datos_limpios")) {
