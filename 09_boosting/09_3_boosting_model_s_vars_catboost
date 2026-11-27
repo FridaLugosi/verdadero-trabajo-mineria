@@ -1,0 +1,371 @@
+# Predicción de GASTOFI_TOTAL en euros. Probado con CatBoost 1.2.10 y XGBoost 3.2.1.1.
+# Instalación de CatBoost para R: https://catboost.ai/docs/en/installation/r-installation-binary-installation
+# Para macOS con la versión ensayada:
+# install.packages("remotes")
+# remotes::install_url("https://github.com/catboost/catboost/releases/download/v1.2.10/catboost-R-darwin-universal2-1.2.10.tgz")
+# En RStudio, elegir un modelo y ejecutar el script. Se puede cargar antes datos_limpios.
+# En terminal:
+# Rscript modelos_viajes_sin_mapa.R datos.csv envio.csv catboost
+# Rscript modelos_viajes_sin_mapa.R datos.csv envio.csv tweedie_calibrado
+
+# Validación opcional: archivo_pliegues <- "pliegues_viajes.csv", o pasar la ruta como cuarto argumento.
+modelo <- "catboost"
+archivo_pliegues <- NULL
+args <- commandArgs(trailingOnly=TRUE)
+if (length(args) > 4L) stop("Uso: Rscript modelos_viajes_sin_mapa.R datos.csv [salida.csv] [modelo] [pliegues.csv]")
+if (length(args) == 4L) archivo_pliegues <- args[4L]
+if (length(args) >= 3L) modelo <- args[3L]
+modelo <- match.arg(modelo, c("catboost","tweedie_calibrado"))
+if (modelo == "catboost" && !requireNamespace("catboost",quietly=TRUE)) {
+  stop("Instale el paquete R catboost (versión probada 1.2.10) y ejecute de nuevo.")
+}
+if (modelo == "tweedie_calibrado" &&
+    (!requireNamespace("xgboost",quietly=TRUE) || packageVersion("xgboost") < "3.0.0" ||
+     !requireNamespace("vctrs",quietly=TRUE))) {
+  stop('Ejecute install.packages(c("xgboost","vctrs")) y use XGBoost 3.0 o superior.')
+}
+output_path <- if (length(args) >= 2L) path.expand(args[2L]) else
+  file.path(path.expand("~/Downloads"), paste0("testing_16",".csv"))
+if (length(args) || !exists("datos_limpios")) {
+  candidatos <- c("datos_limpios(6).csv", path.expand("~/Downloads/datos_limpios(6).csv"))
+  ruta <- if (length(args)) path.expand(args[1L]) else candidatos[file.exists(candidatos)][1L]
+  if (is.na(ruta) && interactive()) ruta <- file.choose()
+  if (is.na(ruta)) stop("Indique el CSV o cargue datos_limpios.")
+  datos_limpios <- read.csv(ruta, stringsAsFactors=FALSE, check.names=FALSE,
+                            fileEncoding="UTF-8", na.strings=c("", "NA"),
+                            colClasses=c(ID="character",CCAA_RESIDENCIA="character"))
+}
+
+target <- "GASTOFI_TOTAL"
+datos <- as.data.frame(datos_limpios)
+base8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
+           "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS")
+stopifnot(all(c("ID", "df_type", target, base8) %in% names(datos)),
+          !anyDuplicated(names(datos)), !anyNA(datos$ID), !anyDuplicated(datos$ID),
+          all(datos$df_type %in% c("train", "test")))
+
+# Predictores de los modelos de referencia. Los seis GASTO_* son indicadores Sí/No.
+plan <- c(base8, "CCAADEST", "MOTIV", "TIPOVIAJ", "MIEMV", "PERNOCT", "ratio_menor",
+          "NESTR_PPAL", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "INGR_HOG", "EDAD",
+          "PAQUETE", "RESERV_ALOJA", "RESERV_TRANSP", "VIAJA_SOLO", "CCAA_RESIDENCIA")
+gasto_flags <- paste0("GASTO_", c("ALOJA", "TRANS", "BAREST", "ACT", "BIENDUR", "RESTO"))
+plan_gastos <- c(plan, gasto_flags, "n_act_total")
+
+# Lista explícita de predictores adicionales del CSV. CCAA_RESIDENCIA es un código nominal.
+extra <- c("PROVDEST", "VIAJA_PAREJA", "VIAJA_HIJOS", "VIAJA_OTROSFAMILIARES", "VIAJA_AMIGOS",
+           "VIAJA_COMPTRABAJO", "AVE", "PAQ_ALOJA", "PAQ_COMBEB", "PAQ_ACT", "BLOQUE_ETAPAS",
+           "PAGO_ALOJA", "PAGO_TRANS", "PAGO_MANUT", "PPAL_TRANSP_PAQ", "PPAL_ALOJA_PAQ",
+           "RESERV_PAQ", "SEXO", "TAMAMU", "URBA", "NACION", "ECIVIL", "CONV", "NIVELEST",
+           "RELAECON", "SITPROF", "TIPHOGAR", "MH", "VIVSEC", "ANT_TRANSP_ANT_LABEL",
+           "ANT_ALOJA_ANT_LABEL", "ANT_PAQ_ANT_LABEL", "VIAJE_TRABAJO",
+           "n_act_exp", "n_act_medium", "n_act_cheap", "N_MENORES")
+actividades <- paste0("ACTI_", c("GOLF", "DEPOR", "NAVEGA", "OTROSNAUTICOS", "CAZA", "SENDER",
+                                 "AVENTURA", "CABALLO", "OTROSDEPORTES", "ESPECDEPOR", "VISITASCULTU", "ESPECULTU",
+                                 "OTRASCULTU", "CIUDADES", "RURALES", "TEMATICOS", "RELAX", "JUEGOS", "GASTRO", "DIVER",
+                                 "RELIGION", "CONGRESOS", "AREASNATU", "PLAYA", "FAMILIA", "COMPRAS"))
+pool <- unique(c(plan_gastos, extra, actividades))
+numeric_vars <- c("NPERNOC", "MIEMV", "EDAD", "MH", "ratio_menor", "ANT_TRANSP_ANT_DIAS",
+                  "ANT_ALOJA_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "n_act_exp", "n_act_medium",
+                  "n_act_cheap", "n_act_total", "PERNOCT", "N_MENORES")
+referencia_amplia <- c(pool, "LOG_NPERNOC", "LOG_PERNOCT")
+stopifnot(all(referencia_amplia %in% names(datos)))
+amplio <- intersect(names(datos), referencia_amplia)
+
+# Tipos del CSV de viajes. CCAA_RESIDENCIA es un código nominal, incluso si R lo lee como entero.
+numericas <- intersect(amplio, c(numeric_vars, "LOG_NPERNOC", "LOG_PERNOCT"))
+a_numero <- function(x) {
+  if (is.numeric(x)) return(as.double(x))
+  z <- suppressWarnings(as.numeric(as.character(x)))
+  if (any(is.na(z) & !is.na(x))) stop("Valor no numérico en una columna numérica.")
+  z
+}
+datos[numericas] <- lapply(datos[numericas], a_numero)
+training <- datos[datos$df_type == "train", , drop = FALSE]
+testing  <- datos[datos$df_type == "test", , drop = FALSE]
+y <- a_numero(training[[target]])
+stopifnot(nrow(training) > 0L, nrow(testing) > 0L, all(is.finite(y)), all(y >= 0),
+          all(is.finite(datos$NPERNOC)), all(datos$NPERNOC >= 1),
+          all(is.finite(datos$MIEMV)), all(datos$MIEMV >= 1))
+# Excluir identificadores, la respuesta y todas sus transformaciones.
+stopifnot(!any(c(target, "LOG_GAST_OF_TOTAL", "SPEND_PPERSON", "SPEND_PNIGHT", "ID", "df_type") %in% amplio))
+
+codigos_xgb <- function(entreno, nuevo, vars) {
+  x <- matrix(NA_real_, nrow(entreno), length(vars), dimnames = list(NULL, vars))
+  z <- matrix(NA_real_, nrow(nuevo), length(vars), dimnames = list(NULL, vars))
+  for (v in vars) {
+    if (v %in% numeric_vars) {
+      x[, v] <- entreno[[v]]
+      z[, v] <- nuevo[[v]]
+    } else {
+      s <- as.character(entreno[[v]])
+      niveles <- unique(s[!is.na(s)])
+      x[, v] <- match(s, niveles) - 1L
+      z[, v] <- match(as.character(nuevo[[v]]), niveles) - 1L
+    }
+  }
+  list(x = x, z = z)
+}
+
+
+# Las dos columnas geográficas se tratan como categorías independientes. Para el par
+# observado se estima su frecuencia en train y la de ese destino en toda la muestra.
+# Se excluye la propia fila del recuento durante el ajuste. Una pareja nueva recibe
+# una frecuencia suavizada con 20 observaciones de referencia.
+variables_viaje <- function(d) {
+  d$PAIS_TRANSP <- paste(d$PAISDEST, d$TRANSPRIN, sep = " | ")
+  d$ALOJ_PAQ <- paste(d$ALOJAPRIN, d$PAQUETE, sep = " | ")
+  d$PAIS_AMERICA_RESTO <- as.numeric(d$PAISDEST %in% c("América", "Resto del mundo"))
+  d$DEST_FUERA_ESP <- as.numeric(d$PAISDEST != "España")
+  d
+}
+frecuencia_rutas <- function(tr, va) {
+  origen <- as.character(tr$CCAA_RESIDENCIA)
+  destino <- as.character(tr$CCAADEST)
+  par <- function(a, b) paste(a, b, sep = " | ")
+  no <- table(origen)
+  nd <- table(destino)
+  nr <- table(par(origen, destino))
+  cuenta <- function(tab, claves) {
+    z <- as.numeric(tab[claves])
+    z[is.na(z)] <- 0
+    z
+  }
+  aplicar <- function(d, propia) {
+    o <- as.character(d$CCAA_RESIDENCIA)
+    dest <- as.character(d$CCAADEST)
+    # Si una categoría falta, la tabla correspondiente no incluye esa observación.
+    resta_d <- propia * !is.na(dest)
+    resta_o <- propia * !is.na(o)
+    pd <- (cuenta(nd, dest) - resta_d + 1) / (nrow(tr) - propia + length(nd) + 1)
+    pr <- (cuenta(nr, par(o, dest)) - propia + 20 * pd) / (cuenta(no, o) - resta_o + 20)
+    cbind(FREQ_RUTA = pr, LOG_AFINIDAD = log(pr / pd))
+  }
+  list(x = aplicar(tr, 1), z = aplicar(va, 0))
+}
+
+# Estas columnas permiten que un árbol poco profundo aprenda una relación distinta
+# entre noches y gasto para cada tipo de alojamiento, categoría hotelera o transporte.
+exposiciones <- function(tr, va) {
+  campos <- c("NPERNOC", "MIEMV", "ALOJAPRIN", "PAISDEST", "NESTR_PPAL", "TRANSPRIN", "ALOJ_MERCADO")
+  d <- rbind(tr[campos], va[campos])
+  raiz <- sqrt(d$NPERNOC)
+  grupo <- sqrt(d$MIEMV)
+  indicador <- function(var) {
+    niveles <- unique(as.character(tr[[var]]))
+    id <- match(as.character(d[[var]]), niveles, nomatch = 0L)
+    outer(id, seq_along(niveles), "==") * 1.0
+  }
+  extra <- cbind(indicador("ALOJAPRIN") * raiz, indicador("PAISDEST") / raiz,
+                 indicador("TRANSPRIN") / raiz, indicador("NESTR_PPAL") * raiz,
+                 raiz / grupo, raiz * (d$ALOJ_MERCADO == "Mercado") / grupo)
+  colnames(extra) <- paste0("EXPOSICION_", seq_len(ncol(extra)))
+  list(x = extra[seq_len(nrow(tr)), , drop = FALSE],
+       z = extra[nrow(tr) + seq_len(nrow(va)), , drop = FALSE])
+}
+
+matrices_tweedie <- function(tr, va) {
+  tr <- variables_viaje(tr)
+  va <- variables_viaje(va)
+  vars <- c(pool, "PAIS_TRANSP", "ALOJ_PAQ")
+  cod <- codigos_xgb(tr, va, vars)
+  num <- c("PAIS_AMERICA_RESTO", "DEST_FUERA_ESP")
+  fr <- frecuencia_rutas(tr, va)
+  x <- cbind(cod$x, as.matrix(tr[num]), fr$x)
+  z <- cbind(cod$z, as.matrix(va[num]), fr$z)
+  tipos <- c(ifelse(vars %in% numeric_vars, "q", "c"), rep("q", 4L))
+  extra <- exposiciones(tr, va)
+  x <- cbind(x, extra$x)
+  z <- cbind(z, extra$z)
+  tipos <- c(tipos, rep("q", ncol(extra$x)))
+  list(x = x, z = z, tipos = tipos)
+}
+
+# La escala se calcula sólo con datos del viaje. Los coeficientes 8 y 2 son parte
+# de la configuración ensayada y no representan noches reales ni tarifas en euros.
+escala_viaje <- function(d) {
+  sqrt(d$NPERNOC + 8 * (d$TRANSPRIN == "Transporte aéreo") + 2 * (d$PAQUETE == "Sí"))
+}
+predecir_tweedie <- function(tr, va, y) {
+  enc <- matrices_tweedie(tr, va)
+  s <- escala_viaje(tr)
+  dx <- xgboost::xgb.DMatrix(enc$x, label = y / s, weight = s / mean(s),
+                             feature_types = enc$tipos, nthread = 1L)
+  dz <- xgboost::xgb.DMatrix(enc$z, feature_types = enc$tipos, nthread = 1L)
+  params <- list(booster = "gbtree", tree_method = "hist",
+                 objective = "reg:tweedie",
+                 max_depth = 4L, eta = 0.045, min_child_weight = 8,
+                 subsample = 0.85, colsample_bytree = 0.9, lambda = 5, nthread = 1L)
+  params$tweedie_variance_power <- 1.5
+  set.seed(123L)
+  mod <- xgboost::xgb.train(params, dx, nrounds = 650L, verbose = 0L)
+  pmax(0, as.numeric(predict(mod, dz)) * escala_viaje(va))
+}
+
+# Los perfiles idénticos se quedan juntos. El reparto equilibra el gasto
+# medio de los perfiles por deciles, calculados dentro de la partición actual.
+asignar_pliegues <- function(perfil, y, k, semilla) {
+  id <- match(perfil, unique(perfil))
+  media <- as.numeric(rowsum(y, id, reorder = FALSE)) / tabulate(id)
+  limites <- unique(quantile(media, probs = seq(0, 1, by = 0.1)))
+  estrato <- if (length(limites) > 1L) cut(media, limites, include.lowest = TRUE) else rep(1L, length(media))
+  set.seed(semilla)
+  pliegue <- integer(length(media))
+  for (g in split(seq_along(media), estrato)) {
+    if (length(g)) pliegue[g[sample.int(length(g))]] <- rep_len(seq_len(k), length(g))
+  }
+  pliegue[id]
+}
+
+
+
+# Un coste de referencia con términos por viaje y términos que crecen con las noches.
+# Los coeficientes se estiman con regresión ridge dentro de cada ajuste.
+coste_referencia <- function(tr, va, y) {
+  d <- rbind(tr, va)
+  n <- nrow(tr)
+  fila <- seq_len(n)
+  noches <- d$NPERNOC / 7
+  raiz <- sqrt(noches)
+  miembros <- d$MIEMV
+  indicadores <- function(v, pesos) {
+    niveles <- unique(as.character(v[fila]))
+    id <- match(as.character(v), niveles, nomatch = 0L)
+    z <- outer(id, seq_along(niveles), "==") * 1.0
+    do.call(cbind, lapply(pesos, function(w) z*w))
+  }
+  bloques <- list(cbind(1, raiz, noches))
+  for (v in c("ALOJAPRIN","ALOJ_MERCADO","NESTR_PPAL","PAISDEST","PAQUETE","TRANSPRIN")) {
+    bloques[[length(bloques)+1L]] <- indicadores(d[[v]], list(1,raiz,noches))
+  }
+  for (v in c("ALOJAPRIN","ALOJ_MERCADO")) {
+    bloques[[length(bloques)+1L]] <- indicadores(d[[v]], list(noches/miembros,raiz/miembros))
+  }
+  for (v in c("TRANSPRIN","PAQUETE","ALOJ_MERCADO")) {
+    par <- paste(d$PAISDEST, d[[v]], sep=" | ")
+    bloques[[length(bloques)+1L]] <- indicadores(par, list(1,0.5*raiz))
+  }
+  X <- do.call(cbind, bloques)
+  A <- X[fila,,drop=FALSE]
+  w <- 1 / escala_viaje(tr)
+  w <- w/mean(w)
+  G <- crossprod(A, A*w)
+  diag(G) <- diag(G) + 8
+  coef <- solve(G, crossprod(A, y*w))
+  pmax(25, as.numeric(X %*% coef))
+}
+
+predecir_catboost <- function(tr, va, y) {
+  # CatBoost aprende el cociente gasto / coste de referencia.
+  # Al predecir se vuelve a la escala de euros multiplicando por el coste de cada viaje.
+  coste <- coste_referencia(tr, va, y)
+  fila <- seq_len(nrow(tr))
+  nuevo <- nrow(tr) + seq_len(nrow(va))
+  s <- escala_viaje(tr)
+  tr <- variables_viaje(tr)
+  va <- variables_viaje(va)
+  cols <- c(pool, "PAIS_TRANSP", "ALOJ_PAQ")
+  d <- rbind(tr[cols], va[cols])
+  for (v in setdiff(cols, numeric_vars)) {
+    valores <- as.character(d[[v]])
+    if (v == "VIAJE_TRABAJO") {
+      valores[tolower(valores)=="true"] <- "True"
+      valores[tolower(valores)=="false"] <- "False"
+    }
+    valores[is.na(valores)] <- "(sin dato)"
+    d[[v]] <- factor(valores)
+  }
+  freq <- frecuencia_rutas(tr,va)
+  exp <- exposiciones(tr,va)
+  cont <- c("PAIS_AMERICA_RESTO","DEST_FUERA_ESP")
+  d <- cbind(d,rbind(tr[cont],va[cont]),rbind(freq$x,freq$z),rbind(exp$x,exp$z))
+  dx <- catboost::catboost.load_pool(d[fila,,drop=FALSE], label=y/coste[fila], weight=s/mean(s))
+  dz <- catboost::catboost.load_pool(d[nuevo,,drop=FALSE])
+  params <- list(loss_function="Tweedie:variance_power=1.5",iterations=1200L,depth=5L,
+                 learning_rate=0.05,l2_leaf_reg=6,one_hot_max_size=4L,thread_count=1L,
+                 logging_level="Silent",allow_writing_files=FALSE,random_seed=123L)
+  mod <- catboost::catboost.train(dx, params=params)
+  p <- catboost::catboost.predict(mod,dz,prediction_type="Exponent",thread_count=1L)
+  as.numeric(p)*coste[nuevo]
+}
+
+# Dos coeficientes por mínimos cuadrados en euros, uno para cada duración.
+factores_calibracion <- function(y, oof, noches) {
+  stopifnot(length(y) == length(oof), all(is.finite(oof)))
+  vapply(c(FALSE, TRUE), function(largo) {
+    i <- (noches > 14) == largo
+    if (!any(i) || sum(oof[i]^2) == 0) return(1)
+    sum(oof[i]*y[i]) / sum(oof[i]^2)
+  }, numeric(1))
+}
+
+ajustar_factores <- function(tr, y, semilla) {
+  perfil <- as.integer(vctrs::vec_group_id(tr[amplio]))
+  fold <- asignar_pliegues(perfil, y, 5L, semilla)
+  oof <- rep(NA_real_, nrow(tr))
+  for (k in 1:5) {
+    fuera <- fold == k
+    oof[fuera] <- predecir_tweedie(tr[!fuera,,drop=FALSE], tr[fuera,,drop=FALSE], y[!fuera])
+  }
+  factores_calibracion(y, oof, tr$NPERNOC)
+}
+
+aplicar_factores <- function(p, noches, coef) p * ifelse(noches > 14, coef[2], coef[1])
+
+# El fichero opcional fija la misma reserva y los mismos cinco pliegues de la comparación.
+# En tweedie_calibrado, cada pliegue externo usa factores estimados dentro de su entrenamiento.
+validar_modelo <- function(ruta) {
+  particion <- read.csv(ruta, colClasses=c(ID="character"))
+  stopifnot(all(c("ID","fold") %in% names(particion)), !anyDuplicated(particion$ID),
+            setequal(training$ID, particion$ID))
+  fold <- particion$fold[match(training$ID, particion$ID)]
+  stopifnot(!anyNA(fold), setequal(fold, 0:5))
+  if (!requireNamespace("vctrs", quietly=TRUE)) stop("La validación agrupada requiere vctrs.")
+  perfil <- vctrs::vec_group_id(training[amplio])
+  stopifnot(!anyDuplicated(unique(data.frame(perfil=as.integer(perfil), fold=fold))$perfil))
+  dev <- fold > 0
+  oof <- base <- rep(NA_real_, length(y))
+  for (k in 1:5) {
+    a <- dev & fold != k
+    b <- fold == k
+    tr <- training[a,,drop=FALSE]
+    va <- training[b,,drop=FALSE]
+    if (modelo == "catboost") {
+      oof[b] <- predecir_catboost(tr, va, y[a])
+    } else {
+      base[b] <- predecir_tweedie(tr, va, y[a])
+      coef <- ajustar_factores(tr, y[a], 9901L)
+      oof[b] <- aplicar_factores(base[b], va$NPERNOC, coef)
+    }
+  }
+  tr <- training[dev,,drop=FALSE]
+  va <- training[!dev,,drop=FALSE]
+  if (modelo == "catboost") {
+    res <- predecir_catboost(tr, va, y[dev])
+  } else {
+    original <- predecir_tweedie(tr, va, y[dev])
+    coef <- factores_calibracion(y[dev], base[dev], tr$NPERNOC)
+    res <- aplicar_factores(original, va$NPERNOC, coef)
+    mostrar_rmse("Tweedie original", base[dev], original, y[dev], y[!dev])
+  }
+  mostrar_rmse(modelo, oof[dev], res, y[dev], y[!dev])
+}
+
+mostrar_rmse <- function(nombre, cv, reserva, y_cv, y_reserva) {
+  rmse <- function(y, p) sqrt(mean((p-y)^2))
+  message(sprintf("%s | CV en euros (%d): %.2f | Reserva en euros (%d): %.2f",
+                  nombre, length(cv), rmse(y_cv,cv), length(reserva), rmse(y_reserva,reserva)))
+}
+
+if (!is.null(archivo_pliegues)) validar_modelo(archivo_pliegues)
+if (modelo == "catboost") {
+  pred <- predecir_catboost(training, testing, y)
+} else {
+  coef <- ajustar_factores(training, y, 2026L)
+  message(sprintf("Factores estimados: hasta 14 noches %.5f, más de 14 noches %.5f.", coef[1], coef[2]))
+  pred <- aplicar_factores(predecir_tweedie(training, testing, y), testing$NPERNOC, coef)
+}
+stopifnot(length(pred)==nrow(testing), all(is.finite(pred)), all(pred>=0))
+salida <- data.frame(ID=testing$ID, GASTOFI_TOTAL=pred)
+dir.create(dirname(output_path), recursive=TRUE, showWarnings=FALSE)
+write.csv(salida,output_path,row.names=FALSE,fileEncoding="UTF-8")
+message(sprintf("%s: %d viajes guardados en %s", modelo, nrow(salida), output_path))
