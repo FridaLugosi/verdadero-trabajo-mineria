@@ -1,0 +1,223 @@
+# Selección de variables para predecir el gasto total de viajes con una SVM radial.
+# Paquetes: install.packages(c("caret", "dplyr", "readr", "doParallel", "recipes", "e1071"))
+library(caret)
+library(dplyr)
+library(readr)
+library(doParallel)
+library(recipes)
+
+# En RStudio se puede cargar datos_limpios antes de ejecutar este script.
+# Si no está cargado, se busca el CSV en el directorio actual o en Descargas.
+if (!exists("datos_limpios")) {
+  rutas <- c("datos_limpios(7).csv", path.expand("~/Downloads/datos_limpios(7).csv"))
+  archivo <- rutas[file.exists(rutas)][1L]
+  if (is.na(archivo)) stop("Cargue datos_limpios en RStudio o ajuste la ruta del CSV.")
+  datos_limpios <- read_csv(archivo, show_col_types = FALSE)
+}
+
+target <- "LOG_GAST_OF_TOTAL"
+selection_metric <- "RMSE_euros"    # También admite "RMSE_log".
+incluir_postviaje <- TRUE           # FALSE para usar sólo datos de planificación.
+output_path <- path.expand("~/Downloads/testing_svm.csv")
+semilla <- 123L
+
+# 1. Dos referencias y seis conjuntos de predictores para la SVM.
+core5 <- c("NPERNOC", "ALOJAPRIN", "TRANSPRIN", "PAISDEST", "TIPOVIAJ")
+previaje_8 <- c("LOG_NPERNOC", "ALOJAPRIN", "ALOJ_MERCADO", "TRANSPRIN",
+                "PAISDEST", "CCAADEST", "PAQ_COMBEB", "VIAJE_TRABAJO")
+viaje <- c("LOG_NPERNOC", "ALOJAPRIN", "TRANSPRIN", "PAISDEST",
+           "TIPOVIAJ", "MOTIV", "MIEMV", "ALOJ_MERCADO")
+reservas <- c(viaje, "NESTR_PPAL", "PAQUETE", "LOW_COST", "ANT_ALOJA_ANT_DIAS")
+ruta <- c("CCAADEST", "CCAA_RESIDENCIA")  # Dos categorías independientes.
+gastos <- c("GASTO_ALOJA", "GASTO_TRANS", "GASTO_BAREST",
+            "GASTO_ACT", "GASTO_BIENDUR", "GASTO_RESTO")  # Indicadores Sí/No.
+actividades <- c("n_act_exp", "n_act_medium", "n_act_cheap")
+
+sets <- list(core5_original = core5, previaje_8 = previaje_8, SVM_viaje = viaje,
+             SVM_reservas = reservas, SVM_ruta = c(reservas, ruta))
+if (incluir_postviaje) {
+  sets <- c(sets, list(
+    SVM_gastos = c(reservas, gastos),
+    SVM_gastos_ruta = c(reservas, gastos, ruta),
+    SVM_gastos_actividades = c(reservas, gastos, ruta, actividades)
+  ))
+}
+
+predictors <- unique(unlist(sets, use.names = FALSE))
+numericas <- c("NPERNOC", "LOG_NPERNOC", "MIEMV", "ANT_ALOJA_ANT_DIAS", actividades)
+categorical <- setdiff(predictors, numericas)
+requeridas <- c("ID", "df_type", target, predictors)
+faltan <- setdiff(requeridas, names(datos_limpios))
+if (length(faltan)) stop("Faltan columnas en el CSV: ", paste(faltan, collapse = ", "))
+
+datos_base <- datos_limpios %>%
+  select(all_of(requeridas)) %>%
+  mutate(across(all_of(categorical), as.factor))
+training <- filter(datos_base, df_type == "train")
+testing <- filter(datos_base, df_type == "test")
+stopifnot(nrow(training) > 0L, nrow(testing) > 0L,
+          nrow(training) + nrow(testing) == nrow(datos_base),
+          !anyNA(datos_base$ID), !anyDuplicated(datos_base$ID),
+          all(is.finite(training[[target]])),
+          selection_metric %in% c("RMSE_log", "RMSE_euros"))
+
+# 2. Reserva estratificada del 30% y 5 pliegues x 3 repeticiones sobre el 70%.
+# Dentro de cada quintil se usa una permutación reproducible del orden de filas.
+orden_por_quintil <- function(y) {
+  breaks <- unique(as.numeric(quantile(y, probs = (0:5) / 5, names = FALSE)))
+  grupo <- if (length(breaks) > 1L) {
+    cut(y, breaks, include.lowest = TRUE, labels = FALSE)
+  } else rep(1L, length(y))
+  u <- runif(length(y))
+  lapply(split(seq_along(y), grupo), function(i) i[order(u[i])])
+}
+
+RNGkind("Mersenne-Twister")
+set.seed(semilla)
+in_train <- sort(unlist(lapply(orden_por_quintil(training[[target]]), function(i) {
+  head(i, ceiling(0.70 * length(i)))
+}), use.names = FALSE))
+train_internal <- training[in_train, , drop = FALSE]
+val_internal <- training[-in_train, , drop = FALSE]
+
+set.seed(semilla)
+cv_folds <- list()
+for (r in seq_len(3L)) {
+  fold_id <- integer(nrow(train_internal))
+  for (i in orden_por_quintil(train_internal[[target]])) {
+    fold_id[i] <- rep_len(seq_len(5L), length(i))
+  }
+  for (k in seq_len(5L)) {
+    cv_folds[[sprintf("Fold%d.Rep%d", k, r)]] <- which(fold_id != k)
+  }
+}
+
+caret_scores <- function(data, lev = NULL, model = NULL) {
+  pred_log <- pmax(0, data$pred)
+  error_log <- pred_log - data$obs
+  error_euros <- expm1(pred_log) - expm1(data$obs)
+  c(RMSE_log = sqrt(mean(error_log^2)), MAE_log = mean(abs(error_log)),
+    RMSE_euros = sqrt(mean(error_euros^2)), MAE_euros = mean(abs(error_euros)))
+}
+ctrl <- trainControl(method = "repeatedcv", number = 5, repeats = 3,
+                     index = cv_folds, summaryFunction = caret_scores,
+                     allowParallel = TRUE, returnResamp = "final")
+
+# 3. SVM radial de regresión con e1071 (LIBSVM), ajustada desde caret.
+# C penaliza los errores que superan epsilon; sigma controla el alcance del kernel.
+# Se deja epsilon fijo en 0.10 unidades log. La receta escala las variables continuas.
+svm_radial <- list(
+  label = "SVM radial (e1071)",
+  library = "e1071",
+  type = "Regression",
+  parameters = data.frame(parameter = c("sigma", "C"), class = c("numeric", "numeric"),
+                          label = c("Sigma", "Coste")),
+  grid = function(x, y, len = NULL, search = "grid") {
+    expand.grid(sigma = 1 / ncol(x), C = 1)
+  },
+  fit = function(x, y, wts, param, lev, last, classProbs, ...) {
+    e1071::svm(x = as.matrix(x), y = as.numeric(y), type = "eps-regression",
+               kernel = "radial", gamma = param$sigma, cost = param$C,
+               epsilon = 0.10, tolerance = 0.001, scale = FALSE,
+               cachesize = 128, fitted = FALSE)
+  },
+  predict = function(modelFit, newdata, submodels = NULL) {
+    as.numeric(predict(modelFit, as.matrix(newdata)))
+  },
+  prob = NULL,
+  sort = function(x) x[order(x$C, x$sigma), , drop = FALSE]
+)
+
+fit_svm <- function(data, vars, grid, control) {
+  subset <- droplevels(as.data.frame(select(data, all_of(c(target, vars)))))
+  rec <- recipe(reformulate(vars, response = target), data = subset) %>%
+    step_impute_median(all_numeric_predictors()) %>%
+    step_zv(all_numeric_predictors()) %>%
+    step_normalize(all_numeric_predictors()) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_unknown(all_nominal_predictors()) %>%
+    step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+    step_zv(all_predictors())
+  # Las indicadoras se mantienen en 0/1. Una categoría infrecuente recibe
+  # la misma distancia por discrepancia que las demás categorías de su variable.
+  train(rec, data = subset, method = svm_radial, trControl = control,
+        metric = selection_metric, maximize = FALSE, tuneGrid = grid)
+}
+
+compare_sets <- function() {
+  cores <- parallel::detectCores()
+  workers <- if (is.na(cores)) 1L else max(1L, min(4L, cores - 1L))
+  if (workers > 1L) {
+    cl <- parallel::makePSOCKcluster(workers)
+    on.exit({
+      foreach::registerDoSEQ()
+      parallel::stopCluster(cl)
+    }, add = TRUE)
+    doParallel::registerDoParallel(cl)
+  } else {
+    foreach::registerDoSEQ()
+  }
+  
+  rows <- models <- setNames(vector("list", length(sets)), names(sets))
+  for (name in names(sets)) {
+    vars <- sets[[name]]
+    # Ajustar el ancho a la cantidad de variables originales hace comparables las rejillas.
+    grid <- expand.grid(sigma = c(0.0625, 0.25, 1) / length(vars), C = c(1, 8, 32))
+    set.seed(semilla)
+    model <- fit_svm(train_internal, vars, grid, ctrl)
+    best <- model$bestTune
+    cv <- model$results
+    scores <- cv[cv$C == best$C & cv$sigma == best$sigma,
+                 c("RMSE_log", "MAE_log", "RMSE_euros", "MAE_euros"), drop = FALSE]
+    stopifnot(nrow(scores) == 1L, all(is.finite(as.matrix(scores))),
+              nrow(model$resample) == length(cv_folds),
+              all(is.finite(model$resample[[selection_metric]])))
+    names(scores) <- paste0("CV_", names(scores))
+    rows[[name]] <- data.frame(Set = name, Num_Variables = length(vars),
+                               Best_C = best$C, Best_sigma = best$sigma, scores)
+    models[[name]] <- model
+  }
+  list(results_df = bind_rows(rows), models_list = models)
+}
+
+# 4. Elegir conjunto y parámetros por CV. Abrir el 30% después de fijar el ganador.
+comparison <- compare_sets()
+results_df <- comparison$results_df
+rank_col <- paste0("CV_", selection_metric)
+results_df <- results_df[order(results_df[[rank_col]], results_df$Num_Variables), ]
+winner <- results_df[1L, , drop = FALSE]
+best_set_name <- winner$Set[[1L]]
+best_vars <- sets[[best_set_name]]
+
+val_scores <- lapply(results_df$Set, function(name) {
+  pred <- predict(comparison$models_list[[name]],
+                  newdata = select(val_internal, all_of(sets[[name]])))
+  caret_scores(data.frame(pred = pred, obs = val_internal[[target]]))
+})
+val_table <- as.data.frame(do.call(rbind, val_scores))
+names(val_table) <- paste0("Val_", names(val_table))
+stopifnot(all(is.finite(as.matrix(val_table))))
+results_df <- bind_cols(results_df, val_table)
+print(tibble::as_tibble(results_df) %>%
+        mutate(across(starts_with(c("CV_", "Val_")), ~ round(.x, 4))),
+      n = Inf, width = Inf)
+message(sprintf("Ganador por CV: %s | RMSE de validación: %.2f euros (%d viajes).",
+                best_set_name, results_df$Val_RMSE_euros[1L], nrow(val_internal)))
+message("Predictores: ", paste(best_vars, collapse = ", "))
+
+# 5. Reajustar con todo train, usando los parámetros ya elegidos.
+final_grid <- data.frame(sigma = winner$Best_sigma, C = winner$Best_C)
+set.seed(semilla)
+final_model <- fit_svm(training, best_vars, final_grid,
+                       trainControl(method = "none", summaryFunction = caret_scores))
+pred_log <- predict(final_model, newdata = select(testing, all_of(best_vars)))
+output_df <- data.frame(ID = testing$ID, GASTOFI_TOTAL = expm1(pmax(0, pred_log)))
+
+# 6. Una predicción en euros por ID, en el orden original del test.
+stopifnot(nrow(output_df) == nrow(testing), identical(output_df$ID, testing$ID),
+          all(is.finite(output_df$GASTOFI_TOTAL)), all(output_df$GASTOFI_TOTAL >= 0))
+dir.create(dirname(output_path), recursive = TRUE, showWarnings = FALSE)
+write_csv(output_df, output_path)
+message(sprintf("CSV: %s | %d viajes | C = %g | sigma = %.6g",
+                output_path, nrow(output_df), winner$Best_C, winner$Best_sigma))
+
