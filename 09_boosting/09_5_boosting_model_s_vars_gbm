@@ -1,0 +1,220 @@
+# GBM para predecir GASTOFI_TOTAL en euros
+# RStudio: cargar datos_limpios y ejecutar source("gbm_viajes.R").
+# Consola: Rscript gbm_viajes.R "datos_limpios(8).csv" envio_gbm_viajes.csv
+# Paquetes: install.packages(c("caret", "gbm", "vctrs", "doParallel"))
+# doParallel es opcional. Sin él se usa un solo proceso.
+suppressPackageStartupMessages({
+  library(caret)
+  library(gbm)
+})
+
+SEED <- 2026L
+N_PROCESOS <- 4L
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) > 0L) {
+  datos <- read.csv(args[1], stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+} else if (exists("datos_limpios")) {
+  datos <- as.data.frame(datos_limpios)
+} else {
+  rutas <- c("datos_limpios(8).csv", "datos_limpios.csv",
+             "~/Downloads/datos_limpios(8).csv", "~/Downloads/datos_limpios.csv")
+  ruta <- path.expand(rutas[file.exists(path.expand(rutas))][1L])
+  if (is.na(ruta)) stop("Cargue datos_limpios en RStudio o indique el CSV al ejecutar Rscript.")
+  datos <- read.csv(ruta, stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+}
+salida <- if (length(args) >= 2L) args[2] else "~/Downloads/envio_gbm_viajes.csv"
+salida <- path.expand(salida)
+
+# 1. Separar los viajes etiquetados y conservar el orden original del test.
+target <- "GASTOFI_TOTAL"
+stopifnot(all(c(target, "ID", "df_type") %in% names(datos)),
+          !anyNA(datos$ID), !anyDuplicated(datos$ID),
+          all(datos$df_type %in% c("train", "test")))
+training <- datos[datos$df_type == "train", , drop = FALSE]
+testing <- datos[datos$df_type == "test", , drop = FALSE]
+y <- training[[target]]
+stopifnot(nrow(testing) > 0L, is.numeric(y), all(is.finite(y)), all(y >= 0))
+
+# Los 94 campos del perfil son los de pool en el script Tweedie de referencia.
+# Los GASTO_* son indicadores Sí/No. El gasto total y sus derivados quedan fuera.
+base8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
+           "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS")
+plan <- c(base8, "CCAADEST", "MOTIV", "TIPOVIAJ", "MIEMV", "PERNOCT", "ratio_menor",
+          "NESTR_PPAL", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "INGR_HOG", "EDAD",
+          "PAQUETE", "RESERV_ALOJA", "RESERV_TRANSP", "VIAJA_SOLO", "CCAA_RESIDENCIA")
+gasto_flags <- paste0("GASTO_", c("ALOJA", "TRANS", "BAREST", "ACT", "BIENDUR", "RESTO"))
+plan_gastos <- c(plan, gasto_flags, "n_act_total")
+
+# Lista explícita de predictores adicionales del CSV. CCAA_RESIDENCIA es un código nominal.
+extra <- c("PROVDEST", "VIAJA_PAREJA", "VIAJA_HIJOS", "VIAJA_OTROSFAMILIARES", "VIAJA_AMIGOS",
+           "VIAJA_COMPTRABAJO", "AVE", "PAQ_ALOJA", "PAQ_COMBEB", "PAQ_ACT", "BLOQUE_ETAPAS",
+           "PAGO_ALOJA", "PAGO_TRANS", "PAGO_MANUT", "PPAL_TRANSP_PAQ", "PPAL_ALOJA_PAQ",
+           "RESERV_PAQ", "SEXO", "TAMAMU", "URBA", "NACION", "ECIVIL", "CONV", "NIVELEST",
+           "RELAECON", "SITPROF", "TIPHOGAR", "MH", "VIVSEC", "ANT_TRANSP_ANT_LABEL",
+           "ANT_ALOJA_ANT_LABEL", "ANT_PAQ_ANT_LABEL", "VIAJE_TRABAJO",
+           "n_act_exp", "n_act_medium", "n_act_cheap", "N_MENORES")
+actividades <- paste0("ACTI_", c("GOLF", "DEPOR", "NAVEGA", "OTROSNAUTICOS", "CAZA", "SENDER",
+                                 "AVENTURA", "CABALLO", "OTROSDEPORTES", "ESPECDEPOR", "VISITASCULTU", "ESPECULTU",
+                                 "OTRASCULTU", "CIUDADES", "RURALES", "TEMATICOS", "RELAX", "JUEGOS", "GASTRO", "DIVER",
+                                 "RELIGION", "CONGRESOS", "AREASNATU", "PLAYA", "FAMILIA", "COMPRAS"))
+pool <- unique(c(plan_gastos, extra, actividades))
+stopifnot(all(pool %in% names(training)))
+# El GBM usa los mismos 93 predictores y el mismo orden que en el ajuste original.
+variables <- intersect(names(training), setdiff(pool, "PROVDEST"))
+
+# Los códigos de residencia son categorías. Los niveles nuevos se tratan como
+# ausentes, que gbm admite. Las etiquetas de «No aplica» se conservan.
+preparar_x <- function(d, referencia) {
+  x <- d[, variables, drop = FALSE]
+  for (v in variables) {
+    z <- referencia[[v]]
+    if (is.character(z) || is.factor(z) || is.logical(z) || v == "CCAA_RESIDENCIA") {
+      niveles <- sort(unique(as.character(z[!is.na(z)])))
+      x[[v]] <- factor(as.character(x[[v]]), levels = niveles)
+    }
+  }
+  x
+}
+
+# 2. Reservar aproximadamente el 20% de los perfiles para evaluación.
+# Un perfil reúne filas idénticas en TODOS los predictores del GBM.
+# El gasto medio por perfil sólo sirve para estratificar los sorteos.
+x <- preparar_x(training, training)
+grupo <- as.integer(vctrs::vec_group_id(x))
+media_grupo <- as.numeric(tapply(y, grupo, mean))
+set.seed(SEED)
+grupos_des <- as.integer(createDataPartition(media_grupo, p = 0.80, list = FALSE))
+des <- grupo %in% grupos_des
+x_des <- preparar_x(training[des, , drop = FALSE], training[des, , drop = FALSE])
+x_val <- preparar_x(training[!des, , drop = FALSE], training[des, , drop = FALSE])
+y_des <- y[des]
+y_val <- y[!des]
+
+# 3. GBM básico, análogo al del ejemplo, como punto de comparación.
+set.seed(SEED)
+gbm_base <- gbm(GASTOFI_TOTAL ~ ., data = data.frame(GASTOFI_TOTAL = y_des, x_des),
+                distribution = "gaussian", n.trees = 100, interaction.depth = 2,
+                n.minobsinnode = 10, shrinkage = 0.05, bag.fraction = 0.5,
+                n.cores = 1, verbose = FALSE)
+
+# 4. Ajustar la profundidad, la tasa de aprendizaje y el número de árboles.
+# Los cinco pliegues se crean aquí. Ningún perfil aparece a ambos lados.
+set.seed(SEED)
+pliegues_grupo <- createFolds(media_grupo[grupos_des], k = 5, returnTrain = FALSE)
+index_out <- lapply(pliegues_grupo, function(i) which(grupo[des] %in% grupos_des[i]))
+index_in <- lapply(index_out, function(i) setdiff(seq_along(y_des), i))
+rmse_euros <- function(obs, pred) sqrt(mean((obs - pmax(0, pred))^2))
+resumen <- function(data, lev = NULL, model = NULL) {
+  c(RMSE = sqrt(mean((data$obs - pmax(0, data$pred))^2)))
+}
+grid <- expand.grid(n.trees = c(100L, 400L, 800L, 1400L),
+                    interaction.depth = c(2L, 4L, 6L),
+                    n.minobsinnode = 10L, shrinkage = c(0.03, 0.07))
+ctrl <- trainControl(method = "cv", number = 5, index = index_in,
+                     indexOut = index_out, summaryFunction = resumen,
+                     savePredictions = "final")
+ajustar_cv <- function(x_ajuste, y_ajuste, rejilla, control) {
+  if (N_PROCESOS > 1L && requireNamespace("doParallel", quietly = TRUE)) {
+    cl <- parallel::makePSOCKcluster(N_PROCESOS)
+    on.exit({ parallel::stopCluster(cl); foreach::registerDoSEQ() }, add = TRUE)
+    doParallel::registerDoParallel(cl)
+  }
+  set.seed(SEED)
+  train(x = x_ajuste, y = y_ajuste, method = "gbm", metric = "RMSE", maximize = FALSE,
+        trControl = control, tuneGrid = rejilla, distribution = "gaussian",
+        bag.fraction = 0.5, verbose = FALSE)
+}
+gbm_cv <- ajustar_cv(x_des, y_des, grid, ctrl)
+mejor <- gbm_cv$bestTune
+print(mejor, row.names = FALSE)
+pred_base <- predict(gbm_base, x_val, n.trees = 100L, type = "response")
+pred_val <- predict(gbm_cv, newdata = x_val)
+rmse_cv <- min(gbm_cv$results$RMSE)
+rmse_base <- rmse_euros(y_val, pred_base)
+rmse_validacion <- rmse_euros(y_val, pred_val)
+cat(sprintf("Desarrollo: %d viajes. Reserva: %d viajes. Predictores: %d.\n",
+            sum(des), sum(!des), length(variables)))
+cat(sprintf("RMSE CV del GBM elegido (media de 5 pliegues): %.2f euros\n", rmse_cv))
+cat(sprintf("RMSE reserva: GBM básico %.2f euros | GBM ajustado %.2f euros\n",
+            rmse_base, rmse_validacion))
+
+# Para cada duración, el factor minimiza el error cuadrático en euros.
+# Cada predicción usada para estimar un factor procede de un pliegue excluido.
+factores_duracion <- function(fit, noches) {
+  oof <- fit$pred[order(fit$pred$rowIndex), , drop = FALSE]
+  stopifnot(identical(oof$rowIndex, seq_along(noches)), all(is.finite(oof$pred)))
+  p <- pmax(0, oof$pred)
+  corto <- noches <= 14
+  factor_euros <- function(i) {
+    denominador <- sum(p[i]^2)
+    if (denominador == 0) return(1)
+    sum(oof$obs[i] * p[i]) / denominador
+  }
+  c(corto = factor_euros(corto), largo = factor_euros(!corto))
+}
+calibrar <- function(p, noches, factores) {
+  pmax(0, p) * ifelse(noches <= 14, factores[["corto"]], factores[["largo"]])
+}
+
+# Evaluación en la misma reserva. Sus respuestas no se usan para calcular los factores.
+factores_des <- factores_duracion(gbm_cv, training$NPERNOC[des])
+pred_val_cal <- calibrar(pred_val, training$NPERNOC[!des], factores_des)
+cat(sprintf("RMSE reserva del GBM con calibración por duración: %.2f euros\n",
+            rmse_euros(y_val, pred_val_cal)))
+
+# 5. Reajustar la configuración elegida con todos los viajes etiquetados.
+# trainControl(method = "none") ajusta un único GBM sin repetir la búsqueda.
+set.seed(SEED)
+gbm_final <- train(x = x, y = y, method = "gbm", tuneGrid = mejor,
+                   trControl = trainControl(method = "none"),
+                   distribution = "gaussian", bag.fraction = 0.5, verbose = FALSE)
+pred <- pmax(0, as.numeric(predict(gbm_final, newdata = preparar_x(testing, training))))
+
+# 6. Calibrar el GBM con predicciones fuera de muestra de todo el entrenamiento.
+# Crear seis pliegues a partir de train. Repartir perfiles de gasto medio similar
+# entre pliegues mantiene representados los viajes baratos y caros en cada uno.
+id_train <- as.integer(vctrs::vec_group_id(training[pool]))
+gasto_medio <- as.numeric(rowsum(y, id_train, reorder = FALSE)) / tabulate(id_train)
+n_pliegues <- min(6L, length(gasto_medio))
+if (n_pliegues < 2L) stop("La calibración necesita al menos dos perfiles de entrenamiento.")
+set.seed(2026L, kind = "Mersenne-Twister", sample.kind = "Rejection")
+orden <- order(gasto_medio, runif(length(gasto_medio)))
+bloques <- split(orden, ceiling(seq_along(orden) / n_pliegues))
+pliegue_perfil <- integer(length(gasto_medio))
+for (bloque in bloques) {
+  pliegue_perfil[bloque] <- sample.int(n_pliegues, length(bloque))
+}
+fold <- pliegue_perfil[id_train]
+pares <- unique(data.frame(perfil = id_train, fold = fold))
+stopifnot(!anyDuplicated(pares$perfil), setequal(fold, seq_len(n_pliegues)))
+
+index_cal_out <- split(seq_along(y), fold)
+index_cal_in <- lapply(index_cal_out, function(i) setdiff(seq_along(y), i))
+ctrl_cal <- trainControl(method = "cv", number = n_pliegues, index = index_cal_in,
+                         indexOut = index_cal_out, savePredictions = "final",
+                         summaryFunction = resumen)
+gbm_cal <- ajustar_cv(x, y, mejor, ctrl_cal)
+factores <- factores_duracion(gbm_cal, training$NPERNOC)
+pred <- calibrar(pred, testing$NPERNOC, factores)
+cat(sprintf("Factores GBM: hasta 14 noches %.6f | más de 14 noches %.6f.\n",
+            factores[["corto"]], factores[["largo"]]))
+
+# 7. Si coinciden los 94 campos de pool, usar el gasto medio de ese perfil en train.
+# Comparar los datos originales conserva también PROVDEST y las categorías raras.
+# Si hay varios importes para el mismo perfil, usar su media en euros.
+perfiles <- vctrs::vec_group_loc(training[pool])
+gasto_perfil <- vapply(perfiles$loc, function(filas) mean(y[filas]), numeric(1))
+indice <- vctrs::vec_match(testing[pool], perfiles$key)
+coincide <- !is.na(indice)
+pred[coincide] <- gasto_perfil[indice[coincide]]
+cat(sprintf("Test: %d viajes con gasto de un perfil idéntico y %d predichos por GBM calibrado.\n",
+            sum(coincide), sum(!coincide)))
+stopifnot(length(pred) == nrow(testing), all(is.finite(pred)))
+envio <- data.frame(ID = testing$ID, GASTOFI_TOTAL = pred)
+dir.create(dirname(salida), recursive = TRUE, showWarnings = FALSE)
+write.csv(envio, salida, row.names = FALSE, fileEncoding = "UTF-8")
+cat(sprintf("%d predicciones guardadas en %s\n", nrow(envio), salida))
+
+# Influencia relativa de los diez predictores principales en el GBM final.
+print(head(summary(gbm_final$finalModel, n.trees = mejor$n.trees, plotit = FALSE), 10),
+      row.names = FALSE)
