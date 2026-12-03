@@ -1,0 +1,381 @@
+# SuperLearner para GASTOFI_TOTAL. Selección de predictores y pesos por RMSE en euros.
+# Ejecutado con R 4.5.0, SuperLearner 2.0-43, ranger 0.17.0, ipred 0.9-15 y xgboost 3.2.1.1.
+# RStudio: cargar datos_limpios y ejecutar este script. Se valida y se genera el envío.
+# Terminal: Rscript superlearner_viajes.R "datos_limpios.csv" envio.csv --validar
+# Sin --validar en terminal se omite la reserva, conservando la validación cruzada.
+# install.packages(c("SuperLearner", "ranger", "ipred", "quadprog", "xgboost", "vctrs"))
+paquetes <- c("SuperLearner", "ranger", "ipred", "quadprog", "xgboost", "vctrs")
+faltan <- paquetes[!vapply(paquetes, requireNamespace, logical(1), quietly = TRUE)]
+if (length(faltan)) stop("Instalar los paquetes: ", paste(faltan, collapse = ", "))
+if (packageVersion("xgboost") < "3.0.0") stop("Se necesita xgboost >= 3.0.0.")
+suppressPackageStartupMessages(library(SuperLearner))
+
+# 1. Entrada y selección de variables
+args <- commandArgs(trailingOnly = TRUE)
+validar <- interactive() || "--validar" %in% args
+args <- args[args != "--validar"]
+if (length(args) > 2L) stop("Uso: Rscript superlearner_viajes.R datos.csv [envio.csv] [--validar]")
+descargas <- path.expand("~/Downloads")
+if (length(args) || !exists("datos_limpios")) {
+  rutas <- if (length(args)) args[1] else {
+    nombres <- c("datos_limpios(20261203-154034).csv", "datos_limpios.csv")
+    c(nombres, file.path(descargas, nombres))
+  }
+  rutas <- rutas[file.exists(rutas)]
+  if (!length(rutas)) stop("Cargue datos_limpios en RStudio o indique la ruta del CSV.")
+  datos_limpios <- read.csv(rutas[1], check.names = FALSE, stringsAsFactors = FALSE,
+                            fileEncoding = "UTF-8", na.strings = c("", "NA"),
+                            colClasses = c(ID = "character", CCAA_RESIDENCIA = "character"))
+}
+ruta_envio <- if (length(args) == 2L) args[2] else file.path(descargas, "envio_superlearner_viajes.csv")
+datos <- as.data.frame(datos_limpios)
+target <- "GASTOFI_TOTAL"
+base8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
+           "PAQ_TRANSP", "TRANSPRIN", "ANT_ALOJA_ANT_DIAS")
+# Predictores de los modelos de referencia. Los seis GASTO_* son indicadores Sí/No.
+plan <- c(base8, "CCAADEST", "MOTIV", "TIPOVIAJ", "MIEMV", "PERNOCT", "ratio_menor",
+          "NESTR_PPAL", "ANT_TRANSP_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "INGR_HOG", "EDAD",
+          "PAQUETE", "RESERV_ALOJA", "RESERV_TRANSP", "VIAJA_SOLO", "CCAA_RESIDENCIA")
+gasto_flags <- paste0("GASTO_", c("ALOJA", "TRANS", "BAREST", "ACT", "BIENDUR", "RESTO"))
+plan_gastos <- c(plan, gasto_flags, "n_act_total")
+
+# Lista explícita de predictores adicionales del CSV. CCAA_RESIDENCIA es un código nominal.
+extra <- c("PROVDEST", "VIAJA_PAREJA", "VIAJA_HIJOS", "VIAJA_OTROSFAMILIARES", "VIAJA_AMIGOS",
+           "VIAJA_COMPTRABAJO", "AVE", "PAQ_ALOJA", "PAQ_COMBEB", "PAQ_ACT", "BLOQUE_ETAPAS",
+           "PAGO_ALOJA", "PAGO_TRANS", "PAGO_MANUT", "PPAL_TRANSP_PAQ", "PPAL_ALOJA_PAQ",
+           "RESERV_PAQ", "SEXO", "TAMAMU", "URBA", "NACION", "ECIVIL", "CONV", "NIVELEST",
+           "RELAECON", "SITPROF", "TIPHOGAR", "MH", "VIVSEC", "ANT_TRANSP_ANT_LABEL",
+           "ANT_ALOJA_ANT_LABEL", "ANT_PAQ_ANT_LABEL", "VIAJE_TRABAJO",
+           "n_act_exp", "n_act_medium", "n_act_cheap", "N_MENORES")
+actividades <- paste0("ACTI_", c("GOLF", "DEPOR", "NAVEGA", "OTROSNAUTICOS", "CAZA", "SENDER",
+                                 "AVENTURA", "CABALLO", "OTROSDEPORTES", "ESPECDEPOR", "VISITASCULTU", "ESPECULTU",
+                                 "OTRASCULTU", "CIUDADES", "RURALES", "TEMATICOS", "RELAX", "JUEGOS", "GASTRO", "DIVER",
+                                 "RELIGION", "CONGRESOS", "AREASNATU", "PLAYA", "FAMILIA", "COMPRAS"))
+pool <- unique(c(plan_gastos, extra, actividades))
+numeric_vars <- c("NPERNOC", "MIEMV", "EDAD", "MH", "ratio_menor", "ANT_TRANSP_ANT_DIAS",
+                  "ANT_ALOJA_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "n_act_exp", "n_act_medium",
+                  "n_act_cheap", "n_act_total", "PERNOCT", "N_MENORES")
+# Compacto conserva los ocho campos de la referencia. Encuesta añade composición,
+# motivo, reservas, geografía, indicadores de gasto y recuento de actividades.
+# Los dos XGBoost usan el conjunto completo de la referencia incluida en el encargo.
+conjuntos <- list(compacto = base8, encuesta = plan_gastos)
+campos_perfil <- c("CCAADEST", "PROVDEST", "PAISDEST", "MOTIV", "TIPOVIAJ", "NPERNOC",
+                   "TRANSPRIN", "ALOJAPRIN", "MIEMV", "ratio_menor", "CCAA_RESIDENCIA", "EDAD", "INGR_HOG")
+stopifnot(all(c("ID", "df_type", target, pool, campos_perfil) %in% names(datos)),
+          !anyDuplicated(names(datos)), !anyDuplicated(datos$ID), !anyNA(datos$ID),
+          all(datos$df_type %in% c("train", "test")),
+          !any(c("ID", "df_type", target, "LOG_GAST_OF_TOTAL", "SPEND_PPERSON", "SPEND_PNIGHT") %in% pool))
+numero <- function(v) {
+  z <- if (is.numeric(v)) as.double(v) else suppressWarnings(as.double(as.character(v)))
+  if (any(!is.finite(z))) stop("Dato numérico no disponible en las columnas requeridas.")
+  z
+}
+datos[numeric_vars] <- lapply(datos[numeric_vars], numero)
+categoricas <- setdiff(pool, numeric_vars)
+datos[categoricas] <- lapply(datos[categoricas], function(v) {
+  z <- as.character(v)
+  z[is.na(z) | !nzchar(z)] <- "(Sin dato)"
+  z
+})
+stopifnot(all(datos$NPERNOC >= 1), all(datos$MIEMV >= 1))
+training <- datos[datos$df_type == "train", , drop = FALSE]
+testing <- datos[datos$df_type == "test", , drop = FALSE]
+y <- numero(training[[target]])
+stopifnot(length(y) > 0, nrow(testing) > 0, all(y >= 0))
+
+# 2. Variables para el modelo lineal, el bosque y el bagging
+# Cada ajuste aprende su vocabulario en las filas de su propio pliegue. Los niveles
+# escasos se reúnen si hay al menos dos. Un nivel nuevo usa ese grupo o la referencia.
+diseno <- function(tr, va, conjunto, lineal, escala) {
+  vars <- conjuntos[[conjunto]]
+  n <- nrow(tr)
+  d <- rbind(tr[vars], va[vars])
+  noches <- d$NPERNOC
+  # Una curva de coste por noche específica de alojamiento y destino en la regresión.
+  duracion <- if (escala == "log") log1p(noches) else sqrt(noches)
+  if (lineal) d$NPERNOC <- duracion
+  anticipacion <- grep("^ANT_.*_DIAS$", vars, value = TRUE)
+  d[anticipacion] <- lapply(d[anticipacion], log1p)
+  # PERNOCT es el producto noches x viajeros en este CSV. Evitar extrapolación lineal del producto.
+  if ("PERNOCT" %in% vars) d$PERNOCT <- log1p(d$PERNOCT)
+  bloques <- list()
+  for (v in vars) {
+    if (v %in% numeric_vars) {
+      bloques[[v]] <- matrix(d[[v]], ncol = 1L, dimnames = list(NULL, v))
+    } else {
+      frec <- sort(table(tr[[v]]), decreasing = TRUE)
+      niveles <- names(frec)
+      raros <- niveles[frec < 10]
+      agrupar <- length(raros) >= 2L && length(raros) < length(niveles)
+      z <- d[[v]]
+      if (agrupar) {
+        z[z %in% raros | !z %in% niveles] <- "(Otros)"
+        niveles <- c(setdiff(niveles, raros), "(Otros)")
+      } else {
+        z[!z %in% niveles] <- niveles[1]
+      }
+      if (length(niveles) < 2L) next
+      indicadores <- outer(z, niveles[-1L], "==") * 1.0
+      colnames(indicadores) <- paste(v, niveles[-1L], sep = "_")
+      bloques[[v]] <- indicadores
+      if (lineal && v %in% c("ALOJAPRIN", "PAISDEST")) {
+        inter <- indicadores * duracion
+        colnames(inter) <- paste0("duracion_", colnames(indicadores))
+        bloques[[paste0(v, "_duracion")]] <- inter
+      }
+    }
+  }
+  x <- do.call(cbind, unname(bloques))
+  colnames(x) <- make.names(colnames(x), unique = TRUE)
+  i <- seq_len(n)
+  if (lineal) {
+    # Algunas categorías describen el mismo hecho. Conservar columnas independientes.
+    q <- qr(cbind(Intercepto = 1, x[i, , drop = FALSE]))
+    cols <- setdiff(q$pivot[seq_len(q$rank)], 1L) - 1L
+    x <- x[, cols, drop = FALSE]
+  }
+  list(tr = as.data.frame(x[i, , drop = FALSE]), va = as.data.frame(x[-i, , drop = FALSE]))
+}
+
+# SuperLearner recibe Y en euros. Cada candidato realiza su transformación interna
+# y devuelve euros antes de que el metamodelo compare errores. newX se predice en
+# la misma llamada. Los árboles se liberan al terminar cada ajuste.
+candidato <- function(tipo, conjunto, escala) {
+  force(tipo)
+  force(conjunto)
+  force(escala)
+  function(Y, X, newX, family, obsWeights, ...) {
+    m <- diseno(X, newX, conjunto, tipo == "lm", escala)
+    respuesta <- switch(escala, euros = Y, log = log1p(Y), raiz = Y / sqrt(X$NPERNOC))
+    ajuste <- switch(tipo,
+                     lm = SuperLearner::SL.lm(respuesta, m$tr, m$va, family, obsWeights),
+                     bosque = SuperLearner::SL.ranger(respuesta, m$tr, m$va, family, obsWeights,
+                                                      num.trees = 300L, mtry = max(1L, floor(ncol(m$tr) / 5)),
+                                                      min.node.size = 5L, num.threads = 2L, verbose = FALSE),
+                     bagging = SuperLearner::SL.ipredbagg(respuesta, m$tr, m$va, family, nbagg = 40L,
+                                                          control = rpart::rpart.control(cp = 0.001, minsplit = 20L, xval = 0L))
+    )
+    p <- as.numeric(ajuste$pred)
+    if (escala == "log") p <- expm1(p)
+    if (escala == "raiz") p <- p * sqrt(newX$NPERNOC)
+    if (any(!is.finite(p))) stop("Predicción no finita en ", tipo, "/", conjunto, "/", escala)
+    list(pred = pmax(0, p), fit = NULL)
+  }
+}
+SL.lm_compacto_euros <- candidato("lm", "compacto", "euros")
+SL.lm_encuesta_euros <- candidato("lm", "encuesta", "euros")
+SL.lm_encuesta_log <- candidato("lm", "encuesta", "log")
+SL.bosque_compacto_euros <- candidato("bosque", "compacto", "euros")
+SL.bosque_encuesta_euros <- candidato("bosque", "encuesta", "euros")
+SL.bosque_encuesta_log <- candidato("bosque", "encuesta", "log")
+SL.bosque_encuesta_raiz <- candidato("bosque", "encuesta", "raiz")
+SL.bagging_encuesta_euros <- candidato("bagging", "encuesta", "euros")
+
+# 3. Los dos XGBoost del adjunto se ofrecen al metamodelo como candidatos individuales.
+codigos_xgb <- function(entreno, nuevo, vars) {
+  x <- matrix(NA_real_, nrow(entreno), length(vars), dimnames = list(NULL, vars))
+  z <- matrix(NA_real_, nrow(nuevo), length(vars), dimnames = list(NULL, vars))
+  for (v in vars) {
+    if (v %in% numeric_vars) {
+      x[, v] <- entreno[[v]]
+      z[, v] <- nuevo[[v]]
+    } else {
+      s <- as.character(entreno[[v]])
+      niveles <- unique(s[!is.na(s)])
+      x[, v] <- match(s, niveles) - 1L
+      z[, v] <- match(as.character(nuevo[[v]]), niveles) - 1L
+    }
+  }
+  list(x = x, z = z)
+}
+
+
+# Las dos columnas geográficas se tratan como categorías independientes. Para el par
+# observado se estima su frecuencia en train y la de ese destino en toda la muestra.
+# Se excluye la propia fila del recuento durante el ajuste. Una pareja nueva recibe
+# una frecuencia suavizada con 20 observaciones de referencia.
+variables_viaje <- function(d) {
+  d$PAIS_TRANSP <- paste(d$PAISDEST, d$TRANSPRIN, sep = " | ")
+  d$ALOJ_PAQ <- paste(d$ALOJAPRIN, d$PAQUETE, sep = " | ")
+  d$PAIS_AMERICA_RESTO <- as.numeric(d$PAISDEST %in% c("América", "Resto del mundo"))
+  d$DEST_FUERA_ESP <- as.numeric(d$PAISDEST != "España")
+  d
+}
+frecuencia_rutas <- function(tr, va) {
+  origen <- as.character(tr$CCAA_RESIDENCIA)
+  destino <- as.character(tr$CCAADEST)
+  par <- function(a, b) paste(a, b, sep = " | ")
+  no <- table(origen)
+  nd <- table(destino)
+  nr <- table(par(origen, destino))
+  cuenta <- function(tab, claves) {
+    z <- as.numeric(tab[claves])
+    z[is.na(z)] <- 0
+    z
+  }
+  aplicar <- function(d, propia) {
+    o <- as.character(d$CCAA_RESIDENCIA)
+    dest <- as.character(d$CCAADEST)
+    # Si una categoría falta, la tabla correspondiente no incluye esa observación.
+    resta_d <- propia * !is.na(dest)
+    resta_o <- propia * !is.na(o)
+    pd <- (cuenta(nd, dest) - resta_d + 1) / (nrow(tr) - propia + length(nd) + 1)
+    pr <- (cuenta(nr, par(o, dest)) - propia + 20 * pd) / (cuenta(no, o) - resta_o + 20)
+    cbind(FREQ_RUTA = pr, LOG_AFINIDAD = log(pr / pd))
+  }
+  list(x = aplicar(tr, 1), z = aplicar(va, 0))
+}
+
+# Estas columnas permiten que un árbol poco profundo aprenda una relación distinta
+# entre noches y gasto para cada tipo de alojamiento, categoría hotelera o transporte.
+exposiciones <- function(tr, va) {
+  campos <- c("NPERNOC", "MIEMV", "ALOJAPRIN", "PAISDEST", "NESTR_PPAL", "TRANSPRIN", "ALOJ_MERCADO")
+  d <- rbind(tr[campos], va[campos])
+  raiz <- sqrt(d$NPERNOC)
+  grupo <- sqrt(d$MIEMV)
+  indicador <- function(var) {
+    niveles <- unique(as.character(tr[[var]]))
+    id <- match(as.character(d[[var]]), niveles, nomatch = 0L)
+    outer(id, seq_along(niveles), "==") * 1.0
+  }
+  extra <- cbind(indicador("ALOJAPRIN") * raiz, indicador("PAISDEST") / raiz,
+                 indicador("TRANSPRIN") / raiz, indicador("NESTR_PPAL") * raiz,
+                 raiz / grupo, raiz * (d$ALOJ_MERCADO == "Mercado") / grupo)
+  colnames(extra) <- paste0("EXPOSICION_", seq_len(ncol(extra)))
+  list(x = extra[seq_len(nrow(tr)), , drop = FALSE],
+       z = extra[nrow(tr) + seq_len(nrow(va)), , drop = FALSE])
+}
+
+matrices_tweedie <- function(tr, va) {
+  tr <- variables_viaje(tr)
+  va <- variables_viaje(va)
+  vars <- c(pool, "PAIS_TRANSP", "ALOJ_PAQ")
+  cod <- codigos_xgb(tr, va, vars)
+  num <- c("PAIS_AMERICA_RESTO", "DEST_FUERA_ESP")
+  fr <- frecuencia_rutas(tr, va)
+  x <- cbind(cod$x, as.matrix(tr[num]), fr$x)
+  z <- cbind(cod$z, as.matrix(va[num]), fr$z)
+  tipos <- c(ifelse(vars %in% numeric_vars, "q", "c"), rep("q", 4L))
+  extra <- exposiciones(tr, va)
+  x <- cbind(x, extra$x)
+  z <- cbind(z, extra$z)
+  tipos <- c(tipos, rep("q", ncol(extra$x)))
+  list(x = x, z = z, tipos = tipos)
+}
+
+# La escala se calcula sólo con datos del viaje. Los coeficientes 8 y 2 son parte
+# de la configuración ensayada y no representan noches reales ni tarifas en euros.
+escala_viaje <- function(d) {
+  sqrt(d$NPERNOC + 8 * (d$TRANSPRIN == "Transporte aéreo") + 2 * (d$PAQUETE == "Sí"))
+}
+candidato_xgb <- function(tweedie) {
+  force(tweedie)
+  function(Y, X, newX, ...) {
+    m <- matrices_tweedie(X, newX)
+    s <- if (tweedie) escala_viaje(X) else rep(1, nrow(X))
+    dx <- xgboost::xgb.DMatrix(m$x, label = Y / s, weight = s / mean(s),
+                               feature_types = m$tipos, nthread = 1L)
+    dz <- xgboost::xgb.DMatrix(m$z, feature_types = m$tipos, nthread = 1L)
+    pars <- list(booster = "gbtree", tree_method = "hist", max_depth = 4L, eta = 0.045,
+                 min_child_weight = 8, subsample = 0.85, colsample_bytree = 0.9,
+                 lambda = 5, nthread = 1L,
+                 objective = if (tweedie) "reg:tweedie" else "reg:squarederror")
+    if (tweedie) pars$tweedie_variance_power <- 1.5
+    set.seed(123L)
+    modelo <- xgboost::xgb.train(pars, dx, nrounds = 650L, verbose = 0L)
+    p <- pmax(0, as.numeric(predict(modelo, dz)))
+    if (tweedie) p <- p * escala_viaje(newX)
+    list(pred = p, fit = NULL)
+  }
+}
+SL.xgb_tweedie <- candidato_xgb(TRUE)
+SL.xgb_euros <- candidato_xgb(FALSE)
+libreria <- c("SL.lm_compacto_euros", "SL.lm_encuesta_euros", "SL.lm_encuesta_log",
+              "SL.bosque_compacto_euros", "SL.bosque_encuesta_euros", "SL.bosque_encuesta_log",
+              "SL.bosque_encuesta_raiz", "SL.bagging_encuesta_euros", "SL.mean",
+              "SL.xgb_tweedie", "SL.xgb_euros")
+
+# 4. Perfiles y pliegues. Un perfil completo siempre queda en una única partición.
+pliegues <- function(d, semilla, k = 5L) {
+  perfil <- as.integer(vctrs::vec_group_id(d[campos_perfil]))
+  u <- which(!duplicated(perfil))
+  banda <- cut(d$NPERNOC[u], breaks = c(0, 14, 30, Inf))
+  estrato <- interaction(banda, d$ALOJ_MERCADO[u], drop = TRUE)
+  set.seed(semilla)
+  fold <- integer(length(u))
+  for (g in split(seq_along(u), estrato)) {
+    orden <- g[sample.int(length(g))]
+    fold[orden] <- rep(sample.int(k), length.out = length(g))
+  }
+  f <- fold[perfil]
+  stopifnot(all(tabulate(f, nbins = k) > 0))
+  unname(split(seq_len(nrow(d)), f))
+}
+# Escalar Y y todas las columnas por la misma constante mantiene el mínimo de
+# cuadrados en euros y evita problemas numéricos al resolver la mezcla convexa.
+metodo_euros <- function() {
+  metodo <- SuperLearner::method.CC_LS()
+  resolver <- metodo$computeCoef
+  metodo$computeCoef <- function(Z, Y, libraryNames, verbose, obsWeights, ...) {
+    escala <- max(1, sqrt(sum(obsWeights * Y^2)))
+    salida <- resolver(Z / escala, Y / escala, libraryNames, verbose, obsWeights, ...)
+    salida$cvRisk <- salida$cvRisk * escala^2
+    salida
+  }
+  metodo
+}
+ajustar <- function(tr, va, Y) {
+  folds <- pliegues(tr, 2026L)
+  set.seed(123L)
+  sl <- SuperLearner::SuperLearner(Y = Y, X = tr[pool], newX = va[pool],
+                                   family = gaussian(), SL.library = libreria, method = metodo_euros(),
+                                   cvControl = list(V = length(folds), validRows = folds),
+                                   control = list(saveFitLibrary = FALSE))
+  if (any(sl$errorsInCVLibrary | sl$errorsInLibrary)) stop("Falló al menos un candidato.")
+  stopifnot(all(is.finite(sl$SL.predict)), all(is.finite(sl$Z)))
+  sl
+}
+rmse <- function(y, p) sqrt(mean((y - p)^2))
+
+# 5. Evaluación en una reserva de perfiles (~20%). Esta reserva no interviene
+# en la selección de los pesos. Los cuatro aprendices del ejemplo también se
+# comparan como ensemble independiente, reajustando sus pesos en los pliegues internos.
+if (validar) {
+  idx <- pliegues(training, 811L)[[1L]]
+  tr <- training[-idx, , drop = FALSE]
+  va <- training[idx, , drop = FALSE]
+  mod <- ajustar(tr, va, y[-idx])
+  meta <- metodo_euros()
+  cuatro <- !grepl("^SL.xgb", mod$libraryNames)
+  pesos4 <- meta$computeCoef(mod$Z[, cuatro], y[-idx], mod$libraryNames[cuatro],
+                             verbose = FALSE, obsWeights = rep(1, nrow(tr)))$coef
+  pred4 <- as.numeric(mod$library.predict[, cuatro] %*% pesos4)
+  pred <- as.numeric(mod$SL.predict)
+  grupos <- list(Todos = rep(TRUE, nrow(va)), Hasta_14 = va$NPERNOC <= 14,
+                 De_15_a_30 = va$NPERNOC > 14 & va$NPERNOC <= 30, Mas_de_30 = va$NPERNOC > 30)
+  resumen <- t(vapply(grupos, function(g) {
+    c(Viajes = sum(g), Cuatro_familias = rmse(y[idx][g], pred4[g]),
+      XGB_Tweedie = rmse(y[idx][g], mod$library.predict[g, "SL.xgb_tweedie_All"]),
+      SuperLearner = rmse(y[idx][g], pred[g]))
+  }, numeric(4)))
+  message("RMSE en euros en la reserva de perfiles")
+  print(round(resumen, 2))
+  if (interactive()) {
+    plot(y[idx], pred, xlab = "Gasto real (€)", ylab = "Predicción (€)", pch = 16,
+         main = sprintf("Reserva de perfiles | RMSE %.2f €", rmse(y[idx], pred)))
+    abline(0, 1, lty = 2, col = "gray40", lwd = 2)
+  }
+}
+
+# 6. Reaprender los pesos con todo train y escribir una predicción por ID de test.
+final <- ajustar(training, testing, y)
+seleccion <- data.frame(Candidato = sub("_All$", "", final$libraryNames),
+                        RMSE_individual_CV = round(sqrt(final$cvRisk), 2),
+                        Peso = round(unname(final$coef), 5), row.names = NULL)
+print(seleccion[order(-seleccion$Peso), ], row.names = FALSE)
+pred <- as.numeric(final$SL.predict)
+stopifnot(length(pred) == nrow(testing), all(is.finite(pred)), all(pred >= 0))
+salida <- data.frame(ID = testing$ID, GASTOFI_TOTAL = pred, check.names = FALSE)
+dir.create(dirname(ruta_envio), recursive = TRUE, showWarnings = FALSE)
+write.csv(salida, ruta_envio, row.names = FALSE, fileEncoding = "UTF-8")
+message(sprintf("%d viajes en el envío. Archivo guardado en %s.", nrow(salida), ruta_envio))
