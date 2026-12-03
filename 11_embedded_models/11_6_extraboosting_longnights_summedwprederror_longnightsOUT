@@ -1,3 +1,5 @@
+BEST ONE YET
+
 # Gasto de viaje en euros. Tweedie con corrección XGBoost de residuos.
 # El modelo general usa todo el entrenamiento. Para predecir una duración superior
 # al máximo de entrenamiento, se repite el ajuste usando los viajes de más de 14 noches.
