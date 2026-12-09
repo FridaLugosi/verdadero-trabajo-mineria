@@ -1,4 +1,4 @@
-#testing 35
+#testing 35_2
 
 # Ensamble de pesos fijos con un segundo pronóstico del gasto en escala logarítmica.
 # Para perfiles nuevos dentro del rango de noches: 90 % del ensamble base + 10 % del modelo log en euros.
@@ -56,6 +56,17 @@ a_numero <- function(x) {
   if (any(is.na(z) & !is.na(x))) stop("Valor no numérico en una columna numérica.")
   z
 }
+
+####managing variables
+bandas_ingreso <- c(
+  "Hasta 999 euros", "De 1000 a 1499 euros", "De 1500 a 2499 euros",
+  "De 2500 a 3499 euros", "De 3500 a 4999 euros", "5000 euros o más"
+)
+
+datos$INGR_HOG <- match(as.character(datos$INGR_HOG), bandas_ingreso)
+numeric_vars <- c(numeric_vars, "INGR_HOG")
+######
+
 datos[numeric_vars] <- lapply(datos[numeric_vars], a_numero)
 training <- datos[datos$df_type == "train", , drop = FALSE]
 testing  <- datos[datos$df_type == "test", , drop = FALSE]
