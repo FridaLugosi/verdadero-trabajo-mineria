@@ -1,0 +1,295 @@
+# Generar datos_limpios con indicadores de ausencia y etiquetas corregidas.
+# Ejecutar antes del modelo. Los indicadores se crean aqui, a partir de datos.
+# La representacion numerica de los tiempos de reserva conserva el mapa original.
+
+library(readr)
+library(dplyr)
+library(tidyr)
+
+# 1. Carga y unificacion de datos
+
+datos <- read.csv("~/Desktop/ESTADISTICA/mineria/treball/datos.csv")
+
+# 2. Indicadores calculados ANTES de sustituir los valores ausentes
+variables_actividad <- names(datos)[startsWith(names(datos), "ACTI_")]
+stopifnot(length(variables_actividad) > 0L)
+
+datos_limpios <- datos
+datos_limpios$INGR_HOG_NO_RESP <- as.integer(
+  is.na(datos$INGR_HOG) | as.character(datos$INGR_HOG) %in% "No contesta"
+)
+datos_limpios$ACTIVIDADES_NO_OBSERVADAS <- as.integer(
+  rowSums(is.na(datos[variables_actividad])) == length(variables_actividad)
+)
+
+LAB_TRABAJO   <- "No aplica (desplazamiento al trabajo)"
+LAB_PAQ_INCL  <- "No aplica (incluido en paquete)"
+LAB_COCHE     <- "No aplica (vehículo propio)"
+LAB_NOMERCADO <- "No aplica (alojamiento no de mercado)"
+LAB_SIN_PAQ   <- "No aplica (sin paquete)"
+LAB_PAQ_SINP  <- "No aplica (paquete sin componente principal)"
+LAB_NO_PAQ    <- "No aplica (no incluido en paquete)"
+LAB_PAQ_DESC  <- "Sin información (paquete desconocido)"
+LAB_SIN_DATO  <- "Sin información"
+
+# 3. Limpieza estructural y tipos
+# ACTI_* se trata mas adelante: no rellenarlo aqui permite conservar su ausencia.
+datos_limpios <- datos_limpios %>%
+  mutate(
+    across(
+      starts_with("PAQ_"),
+      ~ case_when(
+        !is.na(.x) ~ as.character(.x),
+        PAQUETE %in% "No sabe" ~ LAB_PAQ_DESC,
+        TRUE ~ "No aplica"
+      )
+    ),
+    across(
+      c(LOW_COST, AVE, NESTR_PPAL, SITPROF, PAQUETE, GASTO_PAQ),
+      ~ replace_na(as.character(.x), "No aplica")
+    ),
+    across(
+      starts_with("VIAJA_"),
+      ~ replace_na(as.character(.x), "No aplica")
+    ),
+    across(
+      c(NIVELEST, RELAECON),
+      ~ replace_na(as.character(.x), "No aplica (menor de 16)")
+    )
+  ) %>%
+  mutate(across(where(is.character) & !any_of(c("ID", "df_type")), as.factor))
+
+datos_limpios <- datos_limpios %>%
+  mutate(
+    es_trabajo = TIPOVIAJ %in% c("Trabajo", "Desplazamiento al centro de trabajo"),
+    es_estudio = TIPOVIAJ %in% "Estudio",
+    PAGO_ALOJA = case_when(
+      !is.na(PAGO_ALOJA) ~ as.character(PAGO_ALOJA),
+      es_estudio ~ "No preguntado",
+      !es_trabajo ~ "No aplica (viaje no laboral)",
+      GASTO_ALOJA == "No" ~ "No aplica (sin gasto)",
+      TRUE ~ NA_character_
+    ),
+    across(
+      c(PAGO_TRANS, PAGO_MANUT),
+      ~ case_when(
+        !is.na(.x) ~ as.character(.x),
+        es_estudio ~ "No preguntado",
+        !es_trabajo ~ "No aplica (viaje no laboral)",
+        TRUE ~ NA_character_
+      )
+    )
+  ) %>%
+  select(-es_trabajo, -es_estudio)
+
+# Alojamientos para los que no se pregunta por la reserva.
+# Las viviendas intercambiadas pueden tener reserva; no se incluyen en esta lista.
+alojamientos_no_mercado <- c(
+  "Vivienda en propiedad",
+  "Viviendas de familiares, amigos o empresa cedidas gratuitamente",
+  "Otros alojamientos no de mercado",
+  "Viviendas de uso compartido (multipropiedad)"
+)
+
+datos_limpios <- datos_limpios %>%
+  mutate(
+    f_trabajo = TIPOVIAJ %in% "Desplazamiento al centro de trabajo",
+    f_paquete = PAQUETE %in% "Sí",
+    f_sin_paquete = PAQUETE %in% "No",
+    f_paquete_desconocido = PAQUETE %in% "No sabe",
+    f_ppal_tr = PPAL_TRANSP_PAQ %in% "Sí",
+    f_ppal_al = PPAL_ALOJA_PAQ %in% "Sí",
+    f_paq_tr = PAQ_TRANSP %in% "Sí",
+    f_paq_al = PAQ_ALOJA %in% "Sí",
+    f_coche = TRANSPRIN %in% "Automóvil u otros vehículos particulares propios o cedidos",
+    f_nomercado = ALOJAPRIN %in% alojamientos_no_mercado,
+    f_salud = !is.na(MOTIV) & startsWith(as.character(MOTIV), "Tratamiento de salud")
+  ) %>%
+  mutate(
+    across(
+      c(ANT_TRANSP, RESERV_TRANSP),
+      ~ case_when(
+        !is.na(.x) ~ as.character(.x),
+        f_trabajo ~ LAB_TRABAJO,
+        f_ppal_tr ~ LAB_PAQ_INCL,
+        f_coche ~ LAB_COCHE,
+        TRUE ~ NA_character_
+      )
+    ),
+    across(
+      c(ANT_ALOJA, RESERV_ALOJA),
+      ~ case_when(
+        !is.na(.x) ~ as.character(.x),
+        f_trabajo ~ LAB_TRABAJO,
+        f_ppal_al ~ LAB_PAQ_INCL,
+        f_nomercado ~ LAB_NOMERCADO,
+        TRUE ~ NA_character_
+      )
+    ),
+    across(
+      c(ANT_PAQ, RESERV_PAQ),
+      ~ case_when(
+        !is.na(.x) ~ as.character(.x),
+        f_trabajo ~ LAB_TRABAJO,
+        f_paquete_desconocido ~ LAB_PAQ_DESC,
+        f_sin_paquete ~ LAB_SIN_PAQ,
+        f_paquete & !f_ppal_tr & !f_ppal_al ~ LAB_PAQ_SINP,
+        TRUE ~ NA_character_
+      )
+    ),
+    PPAL_TRANSP_PAQ = case_when(
+      !is.na(PPAL_TRANSP_PAQ) ~ as.character(PPAL_TRANSP_PAQ),
+      f_trabajo ~ LAB_TRABAJO,
+      f_paquete_desconocido ~ LAB_PAQ_DESC,
+      !f_paq_tr ~ LAB_NO_PAQ,
+      TRUE ~ NA_character_
+    ),
+    PPAL_ALOJA_PAQ = case_when(
+      !is.na(PPAL_ALOJA_PAQ) ~ as.character(PPAL_ALOJA_PAQ),
+      f_trabajo ~ LAB_TRABAJO,
+      f_paquete_desconocido ~ LAB_PAQ_DESC,
+      f_paq_al & f_nomercado ~ LAB_NOMERCADO,
+      !f_paq_al ~ LAB_NO_PAQ,
+      TRUE ~ NA_character_
+    ),
+    across(
+      starts_with("ACTI_"),
+      ~ case_when(
+        !is.na(.x) ~ as.character(.x),
+        f_trabajo ~ LAB_TRABAJO,
+        f_salud ~ "No aplica (tratamiento de salud)",
+        TRUE ~ LAB_SIN_DATO
+      )
+    )
+  ) %>%
+  select(-starts_with("f_"))
+
+# 4. Variables derivadas originales
+# Las variables derivadas del gasto se excluyen de los predictores del modelo.
+datos_limpios <- datos_limpios %>%
+  mutate(
+    LOG_GAST_OF_TOTAL = if_else(df_type == "train", log1p(GASTOFI_TOTAL), NA_real_),
+    LOG_NPERNOC = log1p(NPERNOC),
+    ratio_menor = MIEMV_15MENOS / MIEMV,
+    SPEND_PPERSON = GASTOFI_TOTAL / MIEMV,
+    SPEND_PNIGHT = log(GASTOFI_TOTAL / NPERNOC)
+  )
+
+# Clasificacion economica del alojamiento: incluye las viviendas intercambiadas.
+aloj_no_mercado <- c(
+  "Vivienda en propiedad",
+  "Viviendas de familiares, amigos o empresa cedidas gratuitamente",
+  "Viviendas de uso compartido (multipropiedad)",
+  "Viviendas intercambiadas",
+  "Otros alojamientos no de mercado"
+)
+datos_limpios$ALOJ_MERCADO <- factor(
+  ifelse(datos_limpios$ALOJAPRIN %in% aloj_no_mercado, "No_mercado", "Mercado")
+)
+
+# 5. Tiempos de reserva: se conserva la representacion original, incluido el 0.
+# La etiqueta del paquete desconocido refleja la correccion de PAQUETE.
+ant_map <- c(
+  "En el mismo día" = 0,
+  "de 2 a 7 días" = 4.5,
+  "de 8 a 15 días" = 11.5,
+  "de 16 a 30 días" = 23,
+  "de 31 a 90 días" = 60,
+  "Más de 3 meses" = 120
+)
+datos_limpios <- datos_limpios %>%
+  mutate(
+    across(
+      c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ),
+      list(
+        ANT_DIAS = ~ coalesce(unname(ant_map[as.character(.x)]), 0),
+        ANT_LABEL = ~ factor(if_else(
+          as.character(.x) %in% names(ant_map),
+          "Reservado", as.character(.x)
+        ))
+      )
+    )
+  ) %>%
+  select(-c(ANT_TRANSP, ANT_ALOJA, ANT_PAQ))
+
+work_motivs <- c(
+  "Desplazamiento al centro de trabajo",
+  "Otros motivos profesionales (asistencia a reuniones, …)",
+  "Congresos, ferias y convenciones"
+)
+datos_limpios <- datos_limpios %>%
+  mutate(VIAJE_TRABAJO = MOTIV %in% work_motivs)
+
+grupos_act <- list(
+  n_act_exp = c(
+    "ACTI_JUEGOS", "ACTI_NAVEGA", "ACTI_RELAX", "ACTI_TEMATICOS",
+    "ACTI_GOLF", "ACTI_AVENTURA", "ACTI_CABALLO", "ACTI_DEPOR"
+  ),
+  n_act_medium = c(
+    "ACTI_VISITASCULTU", "ACTI_ESPECDEPOR", "ACTI_COMPRAS", "ACTI_CIUDADES",
+    "ACTI_OTROSNAUTICOS", "ACTI_GASTRO", "ACTI_OTRASCULTU",
+    "ACTI_ESPECULTU", "ACTI_CONGRESOS", "ACTI_DIVER"
+  ),
+  n_act_cheap = c(
+    "ACTI_AREASNATU", "ACTI_RURALES", "ACTI_PLAYA", "ACTI_SENDER",
+    "ACTI_RELIGION", "ACTI_OTROSDEPORTES", "ACTI_FAMILIA", "ACTI_CAZA"
+  )
+)
+
+# Los contadores siguen contando respuestas "Si". El indicador distingue
+# un bloque no observado de respuestas observadas que suman cero.
+datos_limpios <- datos_limpios %>%
+  mutate(
+    n_act_exp = rowSums(across(all_of(grupos_act$n_act_exp), ~ .x == "Sí")),
+    n_act_medium = rowSums(across(all_of(grupos_act$n_act_medium), ~ .x == "Sí")),
+    n_act_cheap = rowSums(across(all_of(grupos_act$n_act_cheap), ~ .x == "Sí")),
+    n_act_total = n_act_exp + n_act_medium + n_act_cheap,
+    PERNOCT = NPERNOC * MIEMV,
+    LOG_PERNOCT = log(pmax(PERNOCT, 1)),
+    N_MENORES = round(ratio_menor * MIEMV)
+  )
+
+# 6. Transformacion a factor: los nuevos indicadores conservan tipo numerico.
+vars_no_factor <- c(
+  "GRADO_SATISF", "GASTOFI_TOTAL", "LOG_GAST_OF_TOTAL", "EDAD", "NPERNOC",
+  "MIEMV", "MIEMV_15MAS", "MIEMV_15MENOS", "MH", "ID", "df_type", "ANYO",
+  "LOG_NPERNOC", "ratio_menor", "SPEND_PNIGHT", "SPEND_PPERSON",
+  "ANT_ALOJA_ANT_DIAS", "ANT_PAQ_ANT_DIAS", "ANT_TRANSP_ANT_DIAS",
+  "n_act_cheap", "n_act_exp", "n_act_medium", "n_act_total",
+  "N_MENORES", "LOG_PERNOCT", "PERNOCT",
+  "INGR_HOG_NO_RESP", "ACTIVIDADES_NO_OBSERVADAS"
+)
+vars_a_factor <- setdiff(names(datos_limpios), vars_no_factor)
+datos_limpios[vars_a_factor] <- lapply(datos_limpios[vars_a_factor], as.factor)
+
+# Mismas variables eliminadas que en el preprocesamiento original.
+datos_limpios <- datos_limpios %>%
+  select(-c(
+    ANYO, MES, DESTESP, MIEMV_15MENOS, MIEMV_15MAS, GASTO_PAQ,
+    FIDELIDAD_DEST, GRADO_SATISF, PAISNAC, PAISNACIO
+  ))
+
+# 7. Comprobaciones y exportacion
+stopifnot(
+  identical(datos_limpios$ID, datos$ID),
+  nrow(datos_limpios) == nrow(datos),
+  !anyNA(datos_limpios$INGR_HOG_NO_RESP),
+  !anyNA(datos_limpios$ACTIVIDADES_NO_OBSERVADAS),
+  all(datos_limpios$INGR_HOG_NO_RESP %in% c(0L, 1L)),
+  all(datos_limpios$ACTIVIDADES_NO_OBSERVADAS %in% c(0L, 1L))
+)
+
+na_restantes <- colSums(is.na(datos_limpios))
+print(na_restantes[na_restantes > 0L])
+print(datos_limpios %>%
+        group_by(df_type) %>%
+        summarise(
+          viajes = n(),
+          renta_no_informada = sum(INGR_HOG_NO_RESP),
+          actividades_no_observadas = sum(ACTIVIDADES_NO_OBSERVADAS),
+          .groups = "drop"
+        ))
+
+write_csv(datos_limpios, "~/Downloads/datos_limpios.csv")
+message("Datos limpios exportados a ~/Downloads/datos_limpios.csv")
+
