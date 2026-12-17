@@ -1,19 +1,24 @@
 # Opción C exclusivamente: clasificación del error del Tweedie calibrado.
-# RStudio: cargar datos_limpios y ejecutar todo con Source.
-# Terminal: Rscript SVM_C.R datos_limpios.csv [directorio_de_salida]
-# Instalar una vez: install.packages(c("xgboost","ranger","e1071"))
+# Instalar una vez: install.packages(c("xgboost", "ranger", "e1071"))
 # Requiere xgboost >= 3.0.0. No lee predicciones ni particiones anteriores.
 # C: tres probabilidades SVM (sobreestima, cerca, subestima).
 # CV agrupada de 5 pliegues dentro del 80%, 20% de test interno y ajuste final al 100%.
-# Se mantienen la arquitectura, semillas, hiperparámetros y pesos originales de C.
+
 stopifnot(requireNamespace("xgboost", quietly = TRUE), packageVersion("xgboost") >= "3.0.0",
           requireNamespace("e1071", quietly = TRUE), requireNamespace("ranger", quietly = TRUE))
+
+# Utilidades compartidas ----
+filas <- function(d, i) d[i, , drop = FALSE]
+codificar <- function(x) match(x, unique(x))
+
 # Agrupar por igualdad de filas, en el orden de primera aparición.
 # Los códigos enteros por columna mantienen los NA separados del texto.
 id_grupo <- function(d) {
-  claves <- do.call(paste, c(unname(lapply(d, function(x) match(x, unique(x)))), sep = "|"))
-  match(claves, unique(claves))
+  claves <- do.call(paste, c(unname(lapply(d, codificar)), sep = "|"))
+  codificar(claves)
 }
+
+# Datos y predictores ----
 args <- commandArgs(trailingOnly = TRUE)
 ruta_datos <- NULL
 if (length(args) > 2L) stop("Se admiten la ruta de datos_limpios y, opcionalmente, el directorio de salida.")
@@ -22,9 +27,10 @@ if (length(args) >= 1L || !exists("datos_limpios")) {
   rutas <- c(posibles, file.path(path.expand("~/Downloads"), posibles))
   ruta_datos <- if (length(args) >= 1L) args[1L] else rutas[file.exists(rutas)][1L]
   if (is.na(ruta_datos) || !file.exists(ruta_datos)) stop("Cargue datos_limpios o indique su ruta.")
-  datos_limpios <- read.csv(ruta_datos, stringsAsFactors=FALSE, check.names=FALSE, fileEncoding="UTF-8",
-                            na.strings=c("", "NA"), colClasses=c(ID="character", CCAA_RESIDENCIA="character"))
+  datos_limpios <- read.csv(ruta_datos, stringsAsFactors = FALSE, check.names = FALSE, fileEncoding = "UTF-8",
+                            na.strings = c("", "NA"), colClasses = c(ID = "character", CCAA_RESIDENCIA = "character"))
 }
+
 target <- "GASTOFI_TOTAL"
 datos <- as.data.frame(datos_limpios)
 base8 <- c("NPERNOC", "ALOJ_MERCADO", "PAISDEST", "LOW_COST", "ALOJAPRIN",
@@ -63,6 +69,7 @@ a_numero <- function(x) {
   if (any(is.na(z) & !is.na(x))) stop("Valor no numérico en una columna numérica.")
   z
 }
+
 # Misma normalización que testing_36_2 para reproducir la partición.
 # Se admiten las bandas originales o la renta ya codificada de 1 a 6.
 bandas_ingreso <- c("Hasta 999 euros", "De 1000 a 1499 euros", "De 1500 a 2499 euros",
@@ -87,6 +94,7 @@ if (any(falta_paquete)) {
                   sum(falta_paquete & datos$df_type == "test")))
   datos$PAQUETE[falta_paquete] <- "No aplica"
 }
+
 # El predictor conserva "No aplica" separado de "No". Solo "Sí" activa
 # el incremento de escala por paquete.
 training <- datos[datos$df_type == "train", , drop = FALSE]
@@ -99,6 +107,7 @@ stopifnot(nrow(training) > 0L, nrow(testing) > 0L, all(is.finite(y)), all(y >= 0
 # Excluir identificadores, la respuesta y todas sus transformaciones.
 stopifnot(!any(c(target, "LOG_GAST_OF_TOTAL", "SPEND_PPERSON", "SPEND_PNIGHT", "ID", "df_type") %in% pool))
 
+# Preparación de matrices para XGBoost ----
 codigos_xgb <- function(entreno, nuevo, vars) {
   x <- matrix(NA_real_, nrow(entreno), length(vars), dimnames = list(NULL, vars))
   z <- matrix(NA_real_, nrow(nuevo), length(vars), dimnames = list(NULL, vars))
@@ -116,7 +125,6 @@ codigos_xgb <- function(entreno, nuevo, vars) {
   list(x = x, z = z)
 }
 
-
 # Las dos columnas geográficas se tratan como categorías independientes. Para el par
 # observado se estima su frecuencia y la de ese destino en los datos de entrenamiento.
 # Se excluye la propia fila del recuento durante el ajuste. Una pareja nueva recibe
@@ -128,6 +136,7 @@ variables_viaje <- function(d) {
   d$DEST_FUERA_ESP <- as.numeric(d$PAISDEST != "España")
   d
 }
+
 frecuencia_rutas <- function(tr, va) {
   origen <- as.character(tr$CCAA_RESIDENCIA)
   destino <- as.character(tr$CCAADEST)
@@ -195,16 +204,23 @@ matrices_tweedie <- function(tr, va) {
 escala_viaje <- function(d) {
   sqrt(d$NPERNOC + 8 * (d$TRANSPRIN == "Transporte aéreo") + 2 * (d$PAQUETE == "Sí"))
 }
+
+# Parámetros compartidos por los dos objetivos de XGBoost ----
+parametros_xgb <- function(objetivo) {
+  list(
+    booster = "gbtree", tree_method = "hist", objective = objetivo,
+    max_depth = 4L, eta = 0.045, min_child_weight = 8,
+    subsample = 0.85, colsample_bytree = 0.9, lambda = 5, nthread = 1L
+  )
+}
+
 predecir_tweedie <- function(tr, va, y) {
   enc <- matrices_tweedie(tr, va)
   s <- escala_viaje(tr)
   dx <- xgboost::xgb.DMatrix(enc$x, label = y / s, weight = s / mean(s),
                              feature_types = enc$tipos, nthread = 1L)
   dz <- xgboost::xgb.DMatrix(enc$z, feature_types = enc$tipos, nthread = 1L)
-  params <- list(booster = "gbtree", tree_method = "hist",
-                 objective = "reg:tweedie",
-                 max_depth = 4L, eta = 0.045, min_child_weight = 8,
-                 subsample = 0.85, colsample_bytree = 0.9, lambda = 5, nthread = 1L)
+  params <- parametros_xgb("reg:tweedie")
   params$tweedie_variance_power <- 1.5
   set.seed(123L)
   mod <- xgboost::xgb.train(params, dx, nrounds = 650L, verbose = 0L)
@@ -226,6 +242,7 @@ factores <- function(y, pred, largo) {
   }
   c(factor_grupo(!largo), factor_grupo(largo))
 }
+
 aplicar_factores <- function(pred, largo, factores) pred * factores[1L + as.integer(largo)]
 
 # Para cada fila de tr, tanto el Tweedie como sus factores de calibración se
@@ -242,15 +259,15 @@ preparar_base <- function(tr, va, y, fold) {
     a <- fuera_par[1L, j]
     b <- fuera_par[2L, j]
     fuera <- fold %in% grupos[c(a, b)]
-    pp <- predecir_tweedie(tr[!fuera, , drop = FALSE], tr[fuera, , drop = FALSE], y[!fuera])
+    pp <- predecir_tweedie(filas(tr, !fuera), filas(tr, fuera), y[!fuera])
     para_calibrar[fold == grupos[a], b] <- pp[fold[fuera] == grupos[a]]
     para_calibrar[fold == grupos[b], a] <- pp[fold[fuera] == grupos[b]]
   }
   tipico <- numeric(nrow(tr))
   for (k in seq_along(grupos)) {
     fuera <- fold == grupos[k]
-    oof[fuera] <- predecir_tweedie(tr[!fuera, , drop = FALSE],
-                                   tr[fuera, , drop = FALSE], y[!fuera])
+    oof[fuera] <- predecir_tweedie(filas(tr, !fuera),
+                                   filas(tr, fuera), y[!fuera])
     stopifnot(all(is.finite(para_calibrar[!fuera, k])))
     cal <- factores(y[!fuera], para_calibrar[!fuera, k], largo[!fuera])
     tipico[fuera] <- aplicar_factores(oof[fuera], largo[fuera], cal)
@@ -275,9 +292,7 @@ predecir_cuadratico <- function(tr, va, respuesta, rondas, aux = NULL) {
   }
   dx <- xgboost::xgb.DMatrix(enc$x, label = respuesta, feature_types = enc$tipos, nthread = 1L)
   dz <- xgboost::xgb.DMatrix(enc$z, feature_types = enc$tipos, nthread = 1L)
-  params <- list(booster = "gbtree", tree_method = "hist", objective = "reg:squarederror",
-                 max_depth = 4L, eta = 0.045, min_child_weight = 8, subsample = 0.85,
-                 colsample_bytree = 0.9, lambda = 5, nthread = 1L)
+  params <- parametros_xgb("reg:squarederror")
   set.seed(123L)
   modelo <- xgboost::xgb.train(params, dx, nrounds = max(rondas), verbose = 0L)
   valores <- lapply(rondas, function(n) as.numeric(predict(modelo, dz, iterationrange = c(1L, n))))
@@ -299,7 +314,7 @@ predecir_gasto_log <- function(tr, va, Y) {
   pred_log_oof <- rep(NA_real_, length(Y))
   for (k in seq_len(n_pliegues)) {
     fuera <- pliegue == k
-    pred_log_oof[fuera] <- predecir_cuadratico(tr[!fuera, , drop = FALSE], tr[fuera, , drop = FALSE],
+    pred_log_oof[fuera] <- predecir_cuadratico(filas(tr, !fuera), filas(tr, fuera),
                                                y_log[!fuera], 650L)[, 1L]
   }
   factor_duan <- mean(exp(y_log - pred_log_oof))
@@ -326,7 +341,7 @@ evaluar_modelos <- function(tr, va, y, perfil_tr, perfil_va, fold, rondas) {
 }
 
 crear_pliegues <- function(perfiles, y, k = 6L, semilla = 2026L) {
-  id <- match(perfiles, unique(perfiles))
+  id <- codificar(perfiles)
   gasto_medio <- as.numeric(rowsum(y, id, reorder = FALSE)) / tabulate(id)
   n <- min(k, length(gasto_medio))
   if (n < 3L) stop("Se necesitan al menos tres perfiles distintos para calibrar los residuos.")
@@ -370,30 +385,30 @@ euros_bosque <- function(tr, va, Y) {
   as.numeric(predict(modelo, data = z, num.threads = 1L)$predictions)
 }
 
-# =============================================================================
+# SVM y corrección de residuos ----
 # Matriz de predicciones para entrenar la SVM de residuos. La columna k
 # omite el pliegue k por completo. Para etiquetar j se omite además j.
 # La calibración para j se estima con los demás perfiles del mismo pliegue
 # de evaluación del Tweedie, excluyendo el perfil completo de la fila.
 # Permite reutilizar los ajustes por pares sin una tercera ronda de boosting.
-residuos_anidados <- function(y,pares,fold,perfil,largo) {
+residuos_anidados <- function(y, pares, fold, perfil, largo) {
   out <- matrix(NA_real_, nrow(pares), ncol(pares))
-  for(k in seq_len(ncol(pares))) {
-    for(j in setdiff(seq_len(ncol(pares)), k)) {
-      i <- which(fold==j)
-      p <- pares[i,k]
+  for (k in seq_len(ncol(pares))) {
+    for (j in setdiff(seq_len(ncol(pares)), k)) {
+      i <- which(fold == j)
+      p <- pares[i, k]
       stopifnot(all(is.finite(p)))
-      grupos <- match(perfil[i],unique(perfil[i]))
-      g <- as.integer(largo[i])+1L
+      grupos <- codificar(perfil[i])
+      g <- as.integer(largo[i]) + 1L
       subtotal <- function(z, id) {
-        idx <- match(id,unique(id))
-        as.numeric(rowsum(z,idx,reorder=FALSE))[idx]
+        idx <- codificar(id)
+        as.numeric(rowsum(z, idx, reorder = FALSE))[idx]
       }
-      quitar <- function(z) subtotal(z,g) - subtotal(z,grupos)
+      quitar <- function(z) subtotal(z, g) - subtotal(z, grupos)
       den <- quitar(p^2)
-      num <- quitar(y[i]*p)
-      cal <- ifelse(den>1e-8,num/den,1)
-      out[i,k] <- y[i]-p*cal
+      num <- quitar(y[i] * p)
+      cal <- ifelse(den > 1e-8, num / den, 1)
+      out[i, k] <- y[i] - p * cal
     }
   }
   out
@@ -411,16 +426,17 @@ matriz_svm <- function(d, centro, desv, niveles) {
   }
   x
 }
+
 # La SVM recibe solo las cuatro variables originales.
 # Ni el gasto ni el residuo se utilizan como predictores.
 ajustar_svm <- function(d, respuesta, semilla) {
   stopifnot(length(respuesta) == nrow(d), all(is.finite(respuesta)))
   t <- median(abs(respuesta))
-  limites <- c(-t,t)
-  clases <- c("sobreestima","cerca","subestima")
+  limites <- c(-t, t)
+  clases <- c("sobreestima", "cerca", "subestima")
   etiqueta <- factor(ifelse(respuesta < -t, clases[1L],
-                            ifelse(respuesta > t, clases[3L], clases[2L])), levels=clases)
-  if(any(table(etiqueta)<5L)) stop("Muy pocos casos en una clase SVM: C")
+                            ifelse(respuesta > t, clases[3L], clases[2L])), levels = clases)
+  if (any(table(etiqueta) < 5L)) stop("Muy pocos casos en una clase SVM: C")
   niveles <- lapply(d[campos_cat], function(v) unique(as.character(v)))
   centro <- mean(log1p(d$NPERNOC))
   desv <- sd(log1p(d$NPERNOC))
@@ -430,17 +446,19 @@ ajustar_svm <- function(d, respuesta, semilla) {
   # Una sola configuración prefijada. Una diferencia de categoría aporta
   # distancia cuadrática 2. La duración se estandariza solo con el ajuste.
   mod <- e1071::svm(x = x, y = etiqueta, type = "C-classification",
-                    kernel = "radial", cost = 1, gamma = 1/8,
+                    kernel = "radial", cost = 1, gamma = 1 / 8,
                     scale = FALSE, probability = TRUE, cachesize = 128)
   list(mod = mod, clases = clases, limites = limites, centro = centro, desv = desv, niveles = niveles)
 }
+
 prob_svm <- function(obj, d) {
   x <- matriz_svm(d, obj$centro, obj$desv, obj$niveles)
   p <- attr(predict(obj$mod, x, probability = TRUE), "probabilities")
   p <- p[, obj$clases, drop = FALSE]
-  stopifnot(nrow(p) == nrow(d), all(is.finite(p)), all(abs(rowSums(p)-1) < 1e-5))
+  stopifnot(nrow(p) == nrow(d), all(is.finite(p)), all(abs(rowSums(p) - 1) < 1e-5))
   p
 }
+
 # Al predecir el pliegue k, las etiquetas de C proceden solo de ajustes que
 # excluyeron k. En cada pliegue se vuelven a aprender clases y escalado.
 senales <- function(tr, va, p_tr, f, base, anidados) {
@@ -448,65 +466,66 @@ senales <- function(tr, va, p_tr, f, base, anidados) {
   for (k in sort(unique(f))) {
     i <- f == k
     stopifnot(!any(p_tr[i] %in% p_tr[!i]))
-    objetivo <- anidados[!i,k]
-    m <- ajustar_svm(tr[!i,,drop=FALSE], objetivo, 8100L+k)
-    p <- prob_svm(m,tr[i,,drop=FALSE])
-    if(is.null(x)) x <- matrix(NA_real_,nrow(tr),ncol(p),dimnames=list(NULL,colnames(p)))
+    objetivo <- anidados[!i, k]
+    m <- ajustar_svm(filas(tr, !i), objetivo, 8100L + k)
+    p <- prob_svm(m, filas(tr, i))
+    if (is.null(x)) x <- matrix(NA_real_, nrow(tr), ncol(p),
+                                dimnames = list(NULL, colnames(p)))
     x[i,] <- p
   }
   stopifnot(all(is.finite(x)))
   objetivo <- base$residuo
-  m <- ajustar_svm(tr,objetivo,8200L)
-  list(x=x, z=prob_svm(m,va), limites=m$limites)
+  m <- ajustar_svm(tr, objetivo, 8200L)
+  list(x = x, z = prob_svm(m, va), limites = m$limites)
 }
 
 # Corrector de residuos de C con las tres probabilidades de la SVM.
-corregir <- function(tr,va,p_tr,f,base,anidados) {
-  aux <- senales(tr,va,p_tr,f,base,anidados)
-  e <- predecir_cuadratico(tr,va,base$residuo,25L,aux=aux)[,1L]
-  list(ref=pmax(0,base$pred+e), limites=aux$limites)
+corregir <- function(tr, va, p_tr, f, base, anidados) {
+  aux <- senales(tr, va, p_tr, f, base, anidados)
+  e <- predecir_cuadratico(tr, va, base$residuo, 25L, aux = aux)[, 1L]
+  list(ref = pmax(0, base$pred + e), limites = aux$limites)
 }
 
+# Ensamblaje final ----
 predecir_c <- function(tr, va, Y, p_tr, p_va) {
   exacto <- p_va %in% p_tr
   extra <- va$NPERNOC > max(tr$NPERNOC)
   stopifnot(!any(exacto & extra))
   dentro <- !exacto & !extra
   cortos <- dentro & va$NPERNOC <= 14
-  f <- crear_pliegues(p_tr,Y)
-  base <- preparar_base(tr,va,Y,f)
-  anidados <- residuos_anidados(Y,base$pares,f,p_tr,tr$NPERNOC>14)
+  f <- crear_pliegues(p_tr, Y)
+  base <- preparar_base(tr, va, Y, f)
+  anidados <- residuos_anidados(Y, base$pares, f, p_tr, tr$NPERNOC > 14)
   message("C: dirección del error del Tweedie")
-  cfit <- corregir(tr,va,p_tr,f,base,anidados)
-  ref <- cbind(C_residuos=cfit$ref)
+  cfit <- corregir(tr, va, p_tr, f, base, anidados)
+  ref <- cbind(C_residuos = cfit$ref)
   if (any(exacto)) {
-    medias <- tapply(Y,p_tr,mean)
+    medias <- tapply(Y, p_tr, mean)
     ref[exacto,] <- as.numeric(medias[as.character(p_va[exacto])])
   }
   if (any(extra)) {
     largos <- tr$NPERNOC > 14
-    if(length(unique(p_tr[largos]))<3L) stop("Faltan perfiles para extralargos.")
-    ref[extra,] <- predecir_conjunto(tr[largos,,drop=FALSE],va[extra,,drop=FALSE],
-                                     Y[largos],p_tr[largos],p_va[extra])
+    if (length(unique(p_tr[largos])) < 3L) stop("Faltan perfiles para extralargos.")
+    ref[extra,] <- predecir_conjunto(filas(tr, largos), filas(va, extra),
+                                     Y[largos], p_tr[largos], p_va[extra])
   }
   pred <- ref
   # Ensamblaje original de C con el modelo log y el bosque.
-  if(any(dentro)) {
-    l <- predecir_gasto_log(tr,va[dentro,,drop=FALSE],Y)
-    pred[dentro,] <- .90*ref[dentro,,drop=FALSE] + .10*l
-    if(any(cortos)) {
-      b <- euros_bosque(tr,va[cortos,,drop=FALSE],Y)
-      pred[cortos,] <- .75*ref[cortos,,drop=FALSE] + .15*b + .10*l[cortos[dentro]]
+  if (any(dentro)) {
+    l <- predecir_gasto_log(tr, filas(va, dentro), Y)
+    pred[dentro,] <- .90 * filas(ref, dentro) + .10 * l
+    if (any(cortos)) {
+      b <- euros_bosque(tr, filas(va, cortos), Y)
+      pred[cortos,] <- .75 * filas(ref, cortos) + .15 * b + .10 * l[cortos[dentro]]
     }
   }
-  stopifnot(all(is.finite(pred)), all(pred>=0),
-            all(pred[!dentro,,drop=FALSE]==ref[!dentro,1L]))
-  list(pred=pred,exacto=exacto,extra=extra,
-       cortes=c(C_banda_EUR=cfit$limites[2]))
+  stopifnot(all(is.finite(pred)), all(pred >= 0),
+            all(filas(pred, !dentro) == ref[!dentro, 1L]))
+  list(pred = pred, exacto = exacto, extra = extra,
+       cortes = c(C_banda_EUR = cfit$limites[2]))
 }
 
-# FASE 1 — HOLDOUT 80/20 DENTRO DE TRAIN
-# =============================================================================
+# Partición 80/20 y validación cruzada ----
 # Un pliegue de cinco se reserva exclusivamente para validar. Se estratifica
 # por gasto medio del perfil y se agrupan las coincidencias en las 94 variables.
 # La proporción de filas es aproximada para no romper grupos idénticos.
@@ -525,21 +544,21 @@ rmse <- function(observado, predicho) {
             all(is.finite(observado)), all(is.finite(predicho)))
   sqrt(mean((observado - predicho)^2))
 }
+
 # 5-fold CV del ensamble completo, exclusivamente en el 80% de ajuste.
 # Los pliegues internos del Tweedie y de Duan se generan de nuevo en cada ajuste.
-ajuste <- training[i_fit, , drop = FALSE]
+ajuste <- filas(training, i_fit)
 y_fit <- y[i_fit]
 p_fit <- perfil_train[i_fit]
 stopifnot(length(unique(p_fit)) >= 5L)
 fold_cv <- crear_pliegues(p_fit, y_fit, k = 5L, semilla = 4051L)
 stopifnot(setequal(unique(fold_cv), 1:5))
 
-
 datos_tarea <- function(k) {
   if (k == 7L) {
     te <- testing
     te[[target]] <- NA_real_
-    return(list(training,te,y,perfil_train,perfil_test))
+    return(list(training, te, y, perfil_train, perfil_test))
   }
   # Los ID negativos evitan que la regla de perfil exacto sustituya ajustes de train.
   if (k == 6L) {
@@ -547,15 +566,14 @@ datos_tarea <- function(k) {
     te[[target]] <- NA_real_
     pp <- perfil_train
     pp[i_fit] <- -p_fit
-    return(list(ajuste,te,y_fit,p_fit,pp))
+    return(list(ajuste, te, y_fit, p_fit, pp))
   }
   fuera <- fold_cv == k
-  te <- ajuste[fuera,,drop=FALSE]
+  te <- filas(ajuste, fuera)
   te[[target]] <- NA_real_
   stopifnot(!any(p_fit[fuera] %in% p_fit[!fuera]))
-  list(ajuste[!fuera,,drop=FALSE],te,y_fit[!fuera],p_fit[!fuera],p_fit[fuera])
+  list(filas(ajuste, !fuera), te, y_fit[!fuera], p_fit[!fuera], p_fit[fuera])
 }
-
 
 # Las tareas 1 a 5 corresponden a CV, la 6 al ajuste del 80% y la 7 a Kaggle.
 # Para medir TRAIN KPI desactivamos la búsqueda de coincidencias mediante
@@ -563,22 +581,25 @@ datos_tarea <- function(k) {
 # Así se evita devolver el propio gasto de cada fila al medir el ajuste.
 evaluar_tarea <- function(k) {
   d <- datos_tarea(k)
-  message(sprintf("\nAjuste %d de 7 (%d viajes de entrenamiento)",k,nrow(d[[1]])))
+  message(sprintf("\nAjuste %d de 7 (%d viajes de entrenamiento)", k, nrow(d[[1]])))
   res <- do.call(predecir_c, d)
   stopifnot(k == 7L || !any(res$exacto))
   res
 }
+
 kpis <- function(mat, obs) {
   stopifnot(nrow(mat) == length(obs))
   apply(mat, 2, function(col) rmse(obs, col))
 }
-carpeta <- if(length(args)>=2L) args[2L] else file.path(path.expand("~/Downloads"),"SVM_C")
-dir.create(carpeta,recursive=TRUE,showWarnings=FALSE)
+
+# Métricas y archivos de salida ----
+carpeta <- if (length(args) >= 2L) args[2L] else file.path(path.expand("~/Downloads"), "SVM_C")
+dir.create(carpeta, recursive = TRUE, showWarnings = FALSE)
 stopifnot(dir.exists(carpeta))
-guardar <- function(tabla,nombre) {
-  ruta <- file.path(carpeta,paste0(nombre,".csv"))
-  if (!is.null(ruta_datos)) stopifnot(normalizePath(ruta_datos)!=normalizePath(ruta,mustWork=FALSE))
-  write.csv(tabla,ruta,row.names=FALSE,na="",fileEncoding="UTF-8")
+guardar <- function(tabla, nombre) {
+  ruta <- file.path(carpeta, paste0(nombre, ".csv"))
+  if (!is.null(ruta_datos)) stopifnot(normalizePath(ruta_datos) != normalizePath(ruta, mustWork = FALSE))
+  write.csv(tabla, ruta, row.names = FALSE, na = "", fileEncoding = "UTF-8")
 }
 
 # La CV de evaluación tiene 5 pliegues. Dentro de cada ajuste se generan
@@ -590,14 +611,15 @@ for (k in 1:5) {
   filas_cv[[k]] <- data.frame(Fold = k, N = length(obs), as.list(kpis(a$pred, obs)))
   print(filas_cv[[k]], row.names = FALSE)
 }
+
 detalle_cv <- do.call(rbind, filas_cv)
 stopifnot(sum(detalle_cv$N) == length(y_fit))
 guardar(detalle_cv, "pliegues")
 
 # Evaluar con los mismos modelos ajustados sobre el 80%.
 res80 <- evaluar_tarea(6L)
-rmse_train <- kpis(res80$pred[i_fit, , drop = FALSE], y_fit)
-test_interno <- kpis(res80$pred[i_val, , drop = FALSE], y[i_val])
+rmse_train <- kpis(filas(res80$pred, i_fit), y_fit)
+test_interno <- kpis(filas(res80$pred, i_val), y[i_val])
 nombres <- colnames(res80$pred)
 media <- colMeans(detalle_cv[nombres])
 desv <- vapply(detalle_cv[nombres], sd, numeric(1L))
@@ -610,22 +632,23 @@ mostrar <- function() {
                    "INTERNAL TEST KPI" = sprintf("%.4f", test_interno),
                    check.names = FALSE), row.names = FALSE)
 }
+
 mostrar()
 guardar(resumen_kpi, "kpi")
 segmento <- ifelse(training$NPERNOC <= 14, "Hasta 14 noches", "Más de 14 noches")
 por_duracion <- do.call(rbind, lapply(unique(segmento[i_val]), function(s) {
   ii <- i_val & segmento == s
-  data.frame(Duracion = s, N = sum(ii), as.list(kpis(res80$pred[ii,,drop=FALSE], y[ii])))
+  data.frame(Duracion = s, N = sum(ii), as.list(kpis(filas(res80$pred, ii), y[ii])))
 }))
 print(por_duracion, row.names = FALSE)
 guardar(por_duracion, "segmentos")
 # Los modelos finales usan todos los registros etiquetados. El 20% no fija pesos.
 final <- evaluar_tarea(7L)
-salida <- data.frame(ID=testing$ID, GASTOFI_TOTAL=final$pred[,"C_residuos"])
-stopifnot(identical(salida$ID,testing$ID), !anyDuplicated(salida$ID), all(is.finite(salida$GASTOFI_TOTAL)))
-guardar(salida,"envio_C_residuos")
-guardar(data.frame(Ajuste=c("80%","100%"),rbind(res80$cortes,final$cortes)), "umbrales")
+salida <- data.frame(ID = testing$ID, GASTOFI_TOTAL = final$pred[, "C_residuos"])
+stopifnot(identical(salida$ID, testing$ID), !anyDuplicated(salida$ID), all(is.finite(salida$GASTOFI_TOTAL)))
+guardar(salida, "envio_C_residuos")
+guardar(data.frame(Ajuste = c("80%", "100%"), rbind(res80$cortes, final$cortes)), "umbrales")
 mostrar()
 message(sprintf("%d viajes predichos por C, %d perfiles exactos y %d extralargos.",
-                nrow(testing),sum(final$exacto),sum(final$extra)))
+                nrow(testing), sum(final$exacto), sum(final$extra)))
 message("Resultados en ", normalizePath(carpeta))
